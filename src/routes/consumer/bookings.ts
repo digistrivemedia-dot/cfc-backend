@@ -956,6 +956,66 @@ consumerBookingRouter.get("/:id", async (req, res) => {
  * outstanding. A fee invented here would be a developer setting commercial
  * terms. A wallet booking is refunded in full for the same reason.
  */
+/** A tender, as posted to `/:id/pay`. */
+interface Tender {
+  method: "cash" | "upi" | "wallet";
+  amountPaise: number;
+}
+
+/**
+ * Reads and validates the tenders in the request body.
+ *
+ * Accepts the old single-`paymentMethod` shape too, folded into one tender of
+ * the whole due amount — the point of adding a second leg is that a customer
+ * *may* split the payment, not that every caller now has to.
+ */
+function readTenders(body: unknown, duePaise: number): Tender[] {
+  const b = (body ?? {}) as { paymentMethod?: unknown; tenders?: unknown };
+
+  const isMethod = (v: unknown): v is Tender["method"] =>
+    v === "cash" || v === "upi" || v === "wallet";
+
+  if (Array.isArray(b.tenders)) {
+    if (b.tenders.length === 0 || b.tenders.length > 2) {
+      throw badRequest("Split a payment between at most two methods.", "BAD_TENDERS");
+    }
+    const tenders = b.tenders.map((t) => {
+      const row = (t ?? {}) as { method?: unknown; amountPaise?: unknown };
+      if (!isMethod(row.method)) {
+        throw badRequest("Choose how you would like to pay.", "BAD_PAYMENT_METHOD");
+      }
+      if (
+        typeof row.amountPaise !== "number" ||
+        !Number.isInteger(row.amountPaise) ||
+        row.amountPaise <= 0
+      ) {
+        throw badRequest("Each part of the payment needs a whole-rupee amount.", "BAD_AMOUNT");
+      }
+      return { method: row.method, amountPaise: row.amountPaise };
+    });
+
+    const methods = new Set(tenders.map((t) => t.method));
+    if (methods.size !== tenders.length) {
+      throw badRequest("Use each payment method once.", "DUPLICATE_METHOD");
+    }
+    const sum = tenders.reduce((s, t) => s + t.amountPaise, 0);
+    if (sum !== duePaise) {
+      throw badRequest(
+        `The split has to add up to ${rupeesOf(duePaise)}.`,
+        "TENDERS_DONT_ADD_UP",
+      );
+    }
+    return tenders;
+  }
+
+  const method = b.paymentMethod;
+  if (method === "upi" || method === "card") throw notConfigured("Online payment");
+  if (!isMethod(method)) {
+    throw badRequest("Choose how you would like to pay.", "BAD_PAYMENT_METHOD");
+  }
+  return [{ method, amountPaise: duePaise }];
+}
+
 /**
  * Customer 29 → 30 — settle the job once it is finished.
  *
@@ -969,18 +1029,20 @@ consumerBookingRouter.get("/:id", async (req, res) => {
  * completion. A wallet customer who approved ₹3,700 of extra work had an
  * outstanding balance and no button.
  *
- * ## What each method does
+ * ## Splitting the payment
  *
- * | Method | Behaviour |
- * |---|---|
- * | `cash` | The professional collects at the door. Recorded here because the customer is the one holding a phone at that moment. |
- * | `wallet` | Debited now, and **refused if the balance is short** rather than part-paying. |
- * | `upi`, `card` | **503 `NOT_CONFIGURED`.** Razorpay has no keys in this deployment. |
+ * A pro who fronted a merchant's bill out of pocket is sometimes paid back
+ * partly in cash and partly by UPI straight to them — a real pattern this
+ * single-method endpoint could not record. `tenders` accepts **up to two**
+ * entries across `cash`, `upi` and `wallet`, which must sum to exactly what is
+ * due. Both `cash` and the `upi` leg here are **self-declared, the same
+ * honesty-first pattern cash already was** — this is a record of how the
+ * customer says they settled up, not a payment gateway charge. Standalone
+ * online payment (`paymentMethod: "upi" | "card"`, one method, no split) is
+ * unchanged and still a 503: Razorpay has no keys in this deployment.
  *
- * The online methods answer honestly rather than marking a job paid against
- * nothing. §0.3 is firm about why: a stub that auto-succeeds is how an
- * unverified signature check reaches production, and here it would also tell a
- * professional they had been paid when they had not.
+ * `wallet` is still debited for real, and still refused outright if the
+ * balance is short rather than silently covering part of its own leg.
  *
  * Only on a **completed** job. Before that there is nothing to settle: the
  * quoted work may still be cancelled, and the agreement is to pay when the
@@ -988,17 +1050,18 @@ consumerBookingRouter.get("/:id", async (req, res) => {
  */
 consumerBookingRouter.post("/:id/pay", async (req, res) => {
   const customerId = actorOf(req).id;
-  const method = (req.body as { paymentMethod?: unknown })?.paymentMethod;
 
-  if (
-    method !== "cash" &&
-    method !== "wallet" &&
-    method !== "upi" &&
-    method !== "card"
-  ) {
-    throw badRequest("Choose how you would like to pay.", "BAD_PAYMENT_METHOD");
+  // Checked before anything else loads: a bare `paymentMethod: "upi" | "card"`
+  // (no split) answers honestly regardless of the booking's own state, rather
+  // than a developer learning "online payment doesn't work" only after also
+  // learning something about a booking that was beside the point.
+  const bareMethod = (req.body as { tenders?: unknown; paymentMethod?: unknown })
+    ?.tenders === undefined
+    ? (req.body as { paymentMethod?: unknown })?.paymentMethod
+    : undefined;
+  if (bareMethod === "upi" || bareMethod === "card") {
+    throw notConfigured("Online payment");
   }
-  if (method === "upi" || method === "card") throw notConfigured("Online payment");
 
   const booking = await Booking.findOne({
     _id: req.params.id,
@@ -1031,15 +1094,25 @@ consumerBookingRouter.post("/:id/pay", async (req, res) => {
     return;
   }
 
-  if (method === "wallet") {
+  const tenders = readTenders(req.body, duePaise);
+
+  const walletLeg = tenders.find((t) => t.method === "wallet");
+  if (walletLeg) {
     const balance = await walletBalance(customerId);
-    if (balance < duePaise) {
+    if (balance < walletLeg.amountPaise) {
       throw conflict(
-        "Your wallet does not have enough balance for this. Add money, or pay the professional in cash.",
+        "Your wallet does not have enough balance for this. Add money, or pay the rest another way.",
         "INSUFFICIENT_BALANCE",
       );
     }
   }
+
+  const label = (t: Tender) =>
+    t.method === "wallet"
+      ? `Paid ${rupeesOf(t.amountPaise)} from wallet`
+      : t.method === "cash"
+        ? `Paid ${rupeesOf(t.amountPaise)} in cash to the professional`
+        : `Paid ${rupeesOf(t.amountPaise)} by UPI`;
 
   const settled = await Booking.findOneAndUpdate(
     // Guarded on `paid`, so a double-tap cannot debit a wallet twice.
@@ -1047,14 +1120,8 @@ consumerBookingRouter.post("/:id/pay", async (req, res) => {
     {
       $set: { paid: true },
       $push: {
-        events: {
-          at: new Date(),
-          label:
-            method === "wallet"
-              ? `Paid ${rupeesOf(duePaise)} from wallet`
-              : `Paid ${rupeesOf(duePaise)} in cash to the professional`,
-          actor: "Customer",
-        },
+        payTenders: { $each: tenders.map((t) => ({ ...t, at: new Date() })) },
+        events: { $each: tenders.map((t) => ({ at: new Date(), label: label(t), actor: "Customer" })) },
       },
     },
     { new: true },
@@ -1062,7 +1129,7 @@ consumerBookingRouter.post("/:id/pay", async (req, res) => {
 
   if (!settled) throw conflict("This job has already been paid for.", "ALREADY_PAID");
 
-  if (method === "wallet") {
+  if (walletLeg) {
     // A debit is negative, so the balance stays a sum. Written after the
     // booking is settled, so there is never a debit with nothing behind it.
     await WalletEntry.create({
@@ -1070,13 +1137,13 @@ consumerBookingRouter.post("/:id/pay", async (req, res) => {
       customerId,
       kind: "booking",
       label: `${booking.serviceName} — final payment`,
-      amountPaise: -duePaise,
+      amountPaise: -walletLeg.amountPaise,
       bookingReference: booking.reference,
       status: "completed",
     });
   }
 
-  res.json({ paid: true, duePaise, paidWith: method });
+  res.json({ paid: true, duePaise, tenders });
 });
 
 consumerBookingRouter.post("/:id/cancel", async (req, res) => {

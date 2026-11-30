@@ -7,7 +7,12 @@ function rupees(paise: number): string {
 }
 import { actorOf, requireAuth } from "../../middleware/auth";
 import { Quotation, type QuotationDoc } from "../../models/quotation";
-import { Booking, newJobOtp } from "../../models/booking";
+import { Booking, type BookingDoc, newJobOtp } from "../../models/booking";
+import {
+  MaterialRequest,
+  type MaterialRequestDoc,
+} from "../../models/material-request";
+import { newId } from "../../models/id";
 import { notify } from "../../models/notification";
 import { param } from "../../params";
 import { PUBLIC_PREFIX } from "../../uploads";
@@ -126,6 +131,27 @@ consumerQuotationsRouter.get("/count", async (req, res) => {
   );
 });
 
+/**
+ * This quotation's pending material-price counter-offers — only ever
+ * non-empty once `customer_accepted`, which is when the material request a
+ * shop counter-offers on first exists.
+ */
+async function proposalsFor(quotationId: string) {
+  const doc = await MaterialRequest.findOne({
+    quotationId,
+  }).lean<MaterialRequestDoc>();
+  if (!doc) return [];
+  // Loose: a document predating this field has it missing, not null, on lean().
+  return doc.lines
+    .filter((l) => l.proposedPriceByMerchantId != null)
+    .map((l) => ({
+      lineId: l.id,
+      description: l.description,
+      costPaise: l.costPaise,
+      proposedPricePaise: l.proposedPricePaise ?? 0,
+    }));
+}
+
 consumerQuotationsRouter.get("/:id", async (req, res) => {
   const q = await Quotation.findOne({
     _id: param(req, "id"),
@@ -135,7 +161,7 @@ consumerQuotationsRouter.get("/:id", async (req, res) => {
   if (!q || !VISIBLE.includes(q.status)) {
     throw notFound("That quotation could not be found.");
   }
-  res.json(project(q));
+  res.json({ ...project(q), materialPriceProposals: await proposalsFor(q._id) });
 });
 
 /**
@@ -228,6 +254,44 @@ consumerQuotationsRouter.post("/:id/accept", async (req, res) => {
       },
     },
   );
+
+  /**
+   * Fan the materials out to the area's shops.
+   *
+   * One document for the whole job, not one per shop: every approved,
+   * accepting merchant in the booking's area reads the same open lines, and a
+   * line stays open to all of them until one claims it (`routes/merchant/
+   * requests.ts`). Skipped entirely when the quotation priced no materials —
+   * labour-only work has nothing for a shop to supply.
+   */
+  if (claimed.materials.length > 0) {
+    const booking = await Booking.findById(quote.bookingId).lean<BookingDoc>();
+    if (booking) {
+      await MaterialRequest.create({
+        _id: newId("mreq"),
+        bookingId: booking._id,
+        quotationId: claimed._id,
+        jobRef: claimed.jobRef,
+        serviceName: claimed.serviceName,
+        area: booking.address.area,
+        proId: claimed.proId,
+        proName: claimed.proName,
+        proNotes: claimed.proNotes,
+        lines: claimed.materials.map((m, i) => ({
+          id: `mrl_${i}`,
+          description: m.description,
+          quantity: 1,
+          unit: "nos",
+          costPaise: m.costPaise,
+          claimedByMerchantId: null,
+          merchantCostPaise: null,
+          readyAt: null,
+          collectedAt: null,
+        })),
+        declinedBy: [],
+      });
+    }
+  }
 
   /**
    * Tell the professional. **Nothing did.**
@@ -328,4 +392,141 @@ consumerQuotationsRouter.post("/:id/question", async (req, res) => {
     // Said plainly, because the screen promises it and nothing else delivers it.
     message: "The office will call you about this.",
   });
+});
+
+/**
+ * Approve a shop's counter-price on one material line.
+ *
+ * Reads the pending proposal, then re-asserts the exact same merchant id in
+ * the write's own filter — so if that shop's claim lost a race to another
+ * shop claiming the line outright in between (silently cancelling the
+ * proposal, `routes/merchant/requests.ts`), this simply finds nothing to
+ * update rather than resurrecting a proposal that no longer stands.
+ */
+consumerQuotationsRouter.post("/:id/materials/:lineId/accept-price", async (req, res) => {
+  const customerId = actorOf(req).id;
+  const quotationId = param(req, "id");
+  const lineId = param(req, "lineId");
+
+  const quote = await Quotation.findOne({
+    _id: quotationId,
+    customerId,
+  }).lean<QuotationDoc>();
+  if (!quote) throw notFound("That quotation could not be found.");
+
+  const idx = Number(lineId.replace(/^mrl_/, ""));
+  if (!Number.isInteger(idx) || idx < 0 || idx >= quote.materials.length) {
+    throw notFound("That item could not be found.");
+  }
+
+  const doc = await MaterialRequest.findOne({ quotationId }).lean<MaterialRequestDoc>();
+  const line = doc?.lines.find((l) => l.id === lineId);
+  // Loose: a document predating this field has it missing, not null, on lean().
+  if (!doc || !line || line.proposedPriceByMerchantId == null) {
+    throw conflict("There is no pending price request for that item.", "NO_PROPOSAL");
+  }
+  const merchantId = line.proposedPriceByMerchantId;
+  const pricePaise = line.proposedPricePaise ?? 0;
+
+  const claimed = await MaterialRequest.findOneAndUpdate(
+    {
+      _id: doc._id,
+      lines: { $elemMatch: { id: lineId, proposedPriceByMerchantId: merchantId } },
+    },
+    {
+      $set: {
+        "lines.$[line].claimedByMerchantId": merchantId,
+        "lines.$[line].merchantCostPaise": pricePaise,
+        "lines.$[line].proposedPriceByMerchantId": null,
+        "lines.$[line].proposedPricePaise": null,
+        "lines.$[line].proposedAt": null,
+      },
+    },
+    {
+      arrayFilters: [
+        { "line.id": lineId, "line.proposedPriceByMerchantId": merchantId },
+      ],
+    },
+  );
+  if (!claimed) {
+    throw conflict("That price request is no longer available.", "RACE_LOST");
+  }
+
+  const materials = quote.materials.map((m, i) =>
+    i === idx ? { ...m, costPaise: pricePaise } : m,
+  );
+  const totalPaise = materials.reduce((s, m) => s + m.costPaise, 0) + quote.labourPaise;
+  const delta = totalPaise - quote.totalPaise;
+
+  const updatedQuote = await Quotation.findOneAndUpdate(
+    { _id: quotationId },
+    { $set: { materials, totalPaise } },
+    { new: true },
+  ).lean<QuotationDoc>();
+  if (!updatedQuote) throw notFound("That quotation could not be found.");
+
+  await Booking.updateOne(
+    { _id: quote.bookingId },
+    {
+      $inc: { quotedWorkPaise: delta },
+      $push: {
+        events: {
+          at: new Date(),
+          label: `You approved a different price for "${line.description}" — ${rupees(pricePaise)} (was ${rupees(line.costPaise)}). New total ${rupees(totalPaise)}.`,
+          actor: "Customer",
+        },
+      },
+    },
+  );
+
+  await notify({
+    role: "pro",
+    to: quote.proId,
+    kind: "quotation",
+    title: "Material price updated",
+    body: `The customer approved a different price for "${line.description}" on ${quote.jobRef}. New total ${rupees(totalPaise)}.`,
+    href: `/jobs/${quote.bookingId}/quote/status`,
+  });
+
+  res.json({
+    ...project(updatedQuote),
+    materialPriceProposals: await proposalsFor(quotationId),
+  });
+});
+
+/** Decline a shop's counter-price. Leaves the line open at the listed price. */
+consumerQuotationsRouter.post("/:id/materials/:lineId/decline-price", async (req, res) => {
+  const customerId = actorOf(req).id;
+  const quotationId = param(req, "id");
+  const lineId = param(req, "lineId");
+
+  const quote = await Quotation.findOne({
+    _id: quotationId,
+    customerId,
+  }).lean<QuotationDoc>();
+  if (!quote) throw notFound("That quotation could not be found.");
+
+  const updated = await MaterialRequest.findOneAndUpdate(
+    {
+      quotationId,
+      lines: { $elemMatch: { id: lineId, proposedPriceByMerchantId: { $ne: null } } },
+    },
+    {
+      $set: {
+        "lines.$[line].proposedPriceByMerchantId": null,
+        "lines.$[line].proposedPricePaise": null,
+        "lines.$[line].proposedAt": null,
+      },
+    },
+    {
+      arrayFilters: [
+        { "line.id": lineId, "line.proposedPriceByMerchantId": { $ne: null } },
+      ],
+    },
+  );
+  if (!updated) {
+    throw conflict("There is no pending price request for that item.", "NO_PROPOSAL");
+  }
+
+  res.json({ ...project(quote), materialPriceProposals: await proposalsFor(quotationId) });
 });

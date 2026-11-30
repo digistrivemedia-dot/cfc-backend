@@ -20,6 +20,7 @@ import {
   adminUsersRouter,
 } from "./routes/admin/promotions";
 import { adminSettingsRouter } from "./routes/admin/settings";
+import { adminMerchantsRouter } from "./routes/admin/merchants";
 import { adminFaqRouter } from "./routes/admin/faqs";
 import {
   adminTicketRouter,
@@ -32,6 +33,9 @@ import { proEarningsRouter } from "./routes/pro/earnings";
 import { proReviewRouter } from "./routes/pro/reviews";
 import { proProfileRouter } from "./routes/pro/profile";
 import { consumerAuthRouter } from "./routes/consumer/auth";
+import { merchantAuthRouter } from "./routes/merchant/auth";
+import { merchantRequestsRouter } from "./routes/merchant/requests";
+import { merchantProfileRouter } from "./routes/merchant/profile";
 import { consumerAddressRouter } from "./routes/consumer/addresses";
 import { consumerGeocodeRouter } from "./routes/consumer/geocode";
 import { consumerBookingRouter } from "./routes/consumer/bookings";
@@ -128,6 +132,7 @@ export function createApp(): Express {
   app.use("/api/admin/promotions", adminPromotionsRouter);
   app.use("/api/admin/users", adminUsersRouter);
   app.use("/api/admin/settings", adminSettingsRouter);
+  app.use("/api/admin/merchants", adminMerchantsRouter);
   app.use("/api/admin/faqs", adminFaqRouter);
 
   app.use("/api/admin/tickets", adminTicketRouter);
@@ -155,6 +160,11 @@ export function createApp(): Express {
   app.use("/api/consumer/reviews", consumerReviewRouter);
   app.use("/api/consumer/notifications", consumerNotificationRouter);
   app.use("/api/consumer/tickets", consumerTicketRouter);
+
+  /** Merchant. Only the OTP routes are reachable without a token. */
+  app.use("/api/merchant/auth", merchantAuthRouter);
+  app.use("/api/merchant/requests", merchantRequestsRouter);
+  app.use("/api/merchant/profile", merchantProfileRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

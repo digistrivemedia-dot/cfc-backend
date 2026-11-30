@@ -1,5 +1,10 @@
 import { Router } from "express";
-import type { ProJob, ProJobQuotation, ProJobStatus } from "@cfc/types";
+import type {
+  ProJob,
+  ProJobQuotation,
+  ProJobStatus,
+  QuotationMaterialPriceProposal,
+} from "@cfc/types";
 import fsPromises from "node:fs/promises";
 import nodePath from "node:path";
 import { badRequest, conflict, forbidden, notFound } from "../../error";
@@ -40,6 +45,10 @@ import {
   withdrawQuotation,
 } from "../../services/quotation";
 import { Quotation, type QuotationDoc } from "../../models/quotation";
+import {
+  MaterialRequest,
+  type MaterialRequestDoc,
+} from "../../models/material-request";
 import { param } from "../../params";
 
 /**
@@ -92,6 +101,26 @@ function shortName(full: string, phone: string): string {
   return parts[1] ? `${first} ${parts[1].charAt(0)}.` : first;
 }
 
+/** This quotation's pending material-price counter-offers. */
+function proposalsOf(doc: MaterialRequestDoc | undefined): QuotationMaterialPriceProposal[] {
+  if (!doc) return [];
+  return doc.lines
+    // Loose: missing (pre-existing docs) and null both mean "no proposal".
+    .filter((l) => l.proposedPriceByMerchantId != null)
+    .map((l) => ({
+      lineId: l.id,
+      description: l.description,
+      costPaise: l.costPaise,
+      proposedPricePaise: l.proposedPricePaise ?? 0,
+    }));
+}
+
+/** One lookup for a single quotation — call sites outside `quotationsFor`'s batch. */
+async function proposalsForOne(quotationId: string): Promise<QuotationMaterialPriceProposal[]> {
+  const doc = await MaterialRequest.findOne({ quotationId }).lean<MaterialRequestDoc>();
+  return proposalsOf(doc ?? undefined);
+}
+
 /**
  * A quotation as the pro sees it. **The one mapper.**
  *
@@ -99,7 +128,10 @@ function shortName(full: string, phone: string): string {
  * figures and the clock on the job screen cannot drift from the ones on the
  * quotation screen.
  */
-function projectQuotation(q: QuotationDoc): ProJobQuotation {
+function projectQuotation(
+  q: QuotationDoc,
+  materialPriceProposals: QuotationMaterialPriceProposal[] = [],
+): ProJobQuotation {
   return {
     id: q._id,
     status: q.status,
@@ -126,6 +158,7 @@ function projectQuotation(q: QuotationDoc): ProJobQuotation {
     proNotes: q.proNotes,
     materials: q.materials,
     labourPaise: q.labourPaise,
+    materialPriceProposals,
 
     /**
      * What this professional may still do about it.
@@ -178,10 +211,22 @@ async function quotationsFor(
     .sort({ createdAt: -1 })
     .lean<QuotationDoc[]>();
 
+  // One query for every quotation's material requests, same reasoning as the
+  // quotation query itself — a list screen cannot pay one lookup per row.
+  const materialDocs = await MaterialRequest.find({
+    quotationId: { $in: rows.map((q) => q._id) },
+  }).lean<MaterialRequestDoc[]>();
+  const proposalsByQuotationId = new Map(
+    materialDocs.map((doc) => [doc.quotationId, proposalsOf(doc)]),
+  );
+
   const byBooking = new Map<string, ProJobQuotation>();
   for (const q of rows) {
     if (!byBooking.has(q.bookingId)) {
-      byBooking.set(q.bookingId, projectQuotation(q));
+      byBooking.set(
+        q.bookingId,
+        projectQuotation(q, proposalsByQuotationId.get(q._id)),
+      );
     }
   }
   return byBooking;
@@ -975,7 +1020,7 @@ proJobsRouter.get("/jobs/:id/quotation", async (req, res) => {
 
   // The same mapper the job projection uses, so this endpoint and the job
   // screen cannot report different figures or a different clock.
-  res.json(projectQuotation(quote));
+  res.json(projectQuotation(quote, await proposalsForOne(quote._id)));
 });
 
 /**
@@ -1037,7 +1082,7 @@ proJobsRouter.patch("/quotations/:id", async (req, res) => {
   });
 
   if (!result.ok) throw conflict(result.reason, "REVISE_FAILED");
-  res.json(projectQuotation(result.quotation));
+  res.json(projectQuotation(result.quotation, await proposalsForOne(result.quotation._id)));
 });
 
 /**
@@ -1056,7 +1101,7 @@ proJobsRouter.post("/quotations/:id/withdraw", async (req, res) => {
   });
 
   if (!result.ok) throw conflict(result.reason, "WITHDRAW_FAILED");
-  res.json(projectQuotation(result.quotation));
+  res.json(projectQuotation(result.quotation, await proposalsForOne(result.quotation._id)));
 });
 
 /**
@@ -1091,5 +1136,5 @@ proJobsRouter.post("/quotations/:id/start", async (req, res) => {
       : conflict(result.reason, "BAD_STATE");
   }
 
-  res.json(projectQuotation(result.quotation));
+  res.json(projectQuotation(result.quotation, await proposalsForOne(result.quotation._id)));
 });

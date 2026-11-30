@@ -80,6 +80,17 @@ publicRouter.get("/service-pincodes", async (_req, res) => {
 });
 
 /**
+ * The fixed material categories a merchant can be tagged with.
+ *
+ * Public because both the admin "add a shop" form and a merchant's own
+ * profile render the same list, and neither needs a token to read a constant.
+ */
+publicRouter.get("/merchant-categories", async (_req, res) => {
+  const { MERCHANT_CATEGORIES } = await import("../models/merchant");
+  res.json(MERCHANT_CATEGORIES.map((c) => ({ id: c.id, name: c.name })));
+});
+
+/**
  * The catalogue, as a customer sees it.
  *
  * Every route here passes `activeOnly: true`. That single flag is the whole

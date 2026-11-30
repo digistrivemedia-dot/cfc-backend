@@ -142,7 +142,7 @@ export const env = {
   geoapifyKey: optional("GEOAPIFY_API_KEY", ""),
 
   /**
-   * Browser origins allowed to call the API. The three Next apps in dev.
+   * Browser origins allowed to call the API. The four Next apps in dev.
    *
    * An allowlist rather than `*` from the first commit: these endpoints carry
    * a bearer token, and a permissive CORS policy set "temporarily" is the kind
@@ -150,7 +150,7 @@ export const env = {
    */
   corsOrigins: optional(
     "CORS_ORIGINS",
-    "http://localhost:3000,http://localhost:3001,http://localhost:3002",
+    "http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3003",
   )
     .split(",")
     .map((o) => o.trim())

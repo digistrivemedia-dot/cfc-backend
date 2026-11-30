@@ -21,8 +21,9 @@ import { ApiError, badRequest } from "../error";
  * itself, not a way around it — which is exactly what `auth-dialog.tsx` did and
  * why the docs mark it *"never ship."*
  *
- * Shared by the pro and customer flows. `purpose` keeps them separate so a code
- * sent to sign in as a customer cannot be replayed to register as a pro.
+ * Shared by the pro, customer and merchant flows. `purpose` keeps them separate
+ * so a code sent to sign in as a customer cannot be replayed to register as a
+ * pro.
  */
 
 const CODE_LENGTH = 6;
@@ -34,7 +35,7 @@ export const RESEND_SECONDS = 30;
 /** Wrong guesses allowed before the code is burned. */
 const MAX_ATTEMPTS = 5;
 
-export type OtpPurpose = "pro" | "customer";
+export type OtpPurpose = "pro" | "customer" | "merchant";
 
 interface OtpDoc {
   /** `${purpose}:${phone}` — one live code per purpose per number. */

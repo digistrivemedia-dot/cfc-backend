@@ -99,6 +99,19 @@ export interface BookingDoc {
   paymentMethod: "upi" | "card" | "cash" | "wallet";
   paid: boolean;
 
+  /**
+   * How the final settlement (Customer 30) was actually tendered.
+   *
+   * Separate from `paymentMethod`, which is the single method chosen at
+   * **checkout** and is not reusable here: quoted work can grow what is owed
+   * well past what the customer expected to pay, and the pro who fronted
+   * materials cash to a merchant is sometimes paid back partly in cash and
+   * partly by UPI direct to them. **Max two entries, and both are
+   * self-declared** — the same honesty-first pattern as cash already is in
+   * this codebase, not a real gateway charge. `upi` here is never Razorpay.
+   */
+  payTenders: { method: "cash" | "upi" | "wallet"; amountPaise: number; at: Date }[];
+
   /** Null until dispatch assigns one. Phase 6. */
   proId: string | null;
   /**
@@ -242,6 +255,19 @@ const bookingSchema = new Schema<BookingDoc>(
       enum: ["upi", "card", "cash", "wallet"],
     },
     paid: { type: Boolean, default: false },
+    payTenders: {
+      type: [
+        new Schema(
+          {
+            method: { type: String, required: true, enum: ["cash", "upi", "wallet"] },
+            amountPaise: { type: Number, required: true },
+            at: { type: Date, required: true },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
 
     proId: { type: String, default: null, index: true },
     startOtp: { type: String, default: null },
