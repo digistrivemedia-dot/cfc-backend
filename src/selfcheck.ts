@@ -1140,9 +1140,9 @@ async function checkProOnboarding(
       }
       for (const field of [
         "grossPaise",
+        "gstPaise",
         "netPaise",
         "jobCount",
-        "commissionFreeRemaining",
         "warningCount",
       ]) {
         assert.ok(field in performance, `performance is missing "${field}"`);
@@ -1709,18 +1709,18 @@ async function checkBooking(
       await call("POST", "/consumer/bookings/price", { serviceId, addressId }, custToken)
     ).json()) as PriceBreakdownShape;
 
-    check("GST is charged on the platform fee only, never the subtotal", () => {
-      // ₹50 fee -> 9% CGST = ₹4.50, 9% SGST = ₹4.50. Against the ₹500 service
-      // it would be ₹45 each, which overcharges every customer.
-      assert.equal(priced.cgstPaise, 450);
-      assert.equal(priced.sgstPaise, 450);
+    check("the platform fee and its GST are not charged to the customer", () => {
+      // CFC's commission comes out of the pro's settlement after the job
+      // instead (`PRO_GST_BPS`, `Settings.platformFeeBps`) — not added here.
+      assert.equal(priced.platformFeePaise, 0);
+      assert.equal(priced.cgstPaise, 0);
+      assert.equal(priced.sgstPaise, 0);
     });
 
     check("the total adds up from its own parts", () => {
       const sum =
         priced.servicePaise + priced.addOnsPaise - priced.discountPaise +
-        priced.visitChargePaise + priced.platformFeePaise +
-        priced.cgstPaise + priced.sgstPaise;
+        priced.visitChargePaise;
       assert.equal(priced.totalPaise, sum);
     });
 
@@ -1913,9 +1913,10 @@ async function checkBooking(
     ).json()) as { breakdown?: PriceBreakdownShape };
     check("changing a price does not rewrite an existing tax invoice", () => {
       // The failure §4.1 describes: the invoice recomputed from current pricing,
-      // so editing a fee silently altered every historical tax document.
-      assert.equal(after.breakdown?.platformFeePaise, 5_000);
-      assert.equal(after.breakdown?.cgstPaise, 450);
+      // so editing a fee silently altered every historical tax document. The
+      // base price moved from ₹500 to ₹999 just above; this booking's own
+      // frozen breakdown must still read the ₹500 it was actually priced at.
+      assert.equal(after.breakdown?.servicePaise, 50_000);
     });
 
     // -- tabs and counts ----------------------------------------------------
@@ -2264,9 +2265,15 @@ async function checkDispatch(
       assert.ok(left > 0 && left <= 30, `window was ${left}s`);
     });
 
-    check("a pro under 20 jobs pays no commission", () => {
-      // First 20 jobs at 0%, from the agreement.
-      assert.equal(offers[0]?.netEarningPaise, offers[0]?.grossEarningPaise);
+    check("an offer shows net after GST and the platform fee", () => {
+      // There is no commission-free offer any more: 18% GST and the admin's
+      // platform fee come off from job 1, so what the pro is shown on an
+      // offer must already be net of both. Showing gross here would have a
+      // pro accept work on a figure 28% higher than they will be paid.
+      const gross = offers[0]?.grossEarningPaise ?? 0;
+      const net = offers[0]?.netEarningPaise ?? 0;
+      assert.ok(net < gross, "the offer showed gross as if nothing came off");
+      assert.equal(net, gross - Math.round(gross * 0.18) - Math.round(gross * 0.1));
     });
 
     // -- the race: all three accept at once ---------------------------------
@@ -2826,7 +2833,10 @@ async function checkLifecycle(
     // -- the case that must NOT block ---------------------------------------
     const noFix = (await (
       await call("POST", `/pro/jobs/${bookingId}/complete`, { otp: realOtp }, proToken)
-    ).json()) as { ok?: boolean; earning?: { grossPaise?: number; netPaise?: number; commissionFree?: boolean } };
+    ).json()) as {
+      ok?: boolean;
+      earning?: { grossPaise?: number; gstPaise?: number; cfcFeePaise?: number; netPaise?: number };
+    };
     check("an UNKNOWN distance does not block completion", () => {
       // The rule not to "improve": a weak indoor signal is the one thing the
       // pro cannot fix, and blocking there makes the platform's proof
@@ -2847,9 +2857,12 @@ async function checkLifecycle(
       assert.equal(noFix.earning?.grossPaise, 175_000);
     });
 
-    check("a pro under 20 jobs is settled commission-free", () => {
-      assert.equal(noFix.earning?.commissionFree, true);
-      assert.equal(noFix.earning?.netPaise, 175_000);
+    check("GST and the platform fee are both deducted from the gross", () => {
+      // Default settings: 18% GST (fixed) + 10% platform fee (admin-set),
+      // both computed on the same 175,000 gross, never compounded.
+      assert.equal(noFix.earning?.gstPaise, 31_500);
+      assert.equal(noFix.earning?.cfcFeePaise, 17_500);
+      assert.equal(noFix.earning?.netPaise, 126_000);
     });
 
     check("the settlement is frozen onto the booking", () => {
@@ -3241,10 +3254,13 @@ async function checkLifecycle(
     const proNotes = (await (
       await call("GET", "/pro/notifications", undefined, proToken)
     ).json()) as { kind: string; title: string }[];
-    check("the pro was notified of the job and the settlement", () => {
+    check("the pro was notified of the job and of what it is worth", () => {
       const titles = proNotes.map((n) => n.title);
       assert.ok(titles.some((t) => t.includes("Job accepted")), titles.join(" | "));
-      assert.ok(titles.some((t) => t.includes("Job settled")), titles.join(" | "));
+      // "Job completed", not "Job settled": nothing has been paid at this
+      // point, and a notification claiming a settlement would be contradicted
+      // by the pro's own balance screen seconds later.
+      assert.ok(titles.some((t) => t.includes("Job completed")), titles.join(" | "));
     });
 
     const custBadge = (await (
@@ -3333,7 +3349,10 @@ async function checkLifecycle(
       assert.equal(minePerf?.avgRating, 5);
     });
 
-    check("earnings on the report come from the ledger", () => {
+    check("earnings on the report come from the work, not the wallet", () => {
+      // A completed job has earned its money whether or not an admin has
+      // released it yet; reading the wallet here would rank a pro by how
+      // promptly someone pressed Transfer.
       assert.ok((minePerf?.earnedPaise ?? 0) > 0);
     });
 
@@ -4515,8 +4534,10 @@ async function checkQuotations(
  *   ₹1,205 disagreement about a pro's own income from two defensible cutoffs,
  *   so the check sums the series and compares it to the headline.
  *
- *   **pending is not available.** Money inside the 48-hour window must not be
- *   withdrawable, or a pro is shown a figure they cannot take.
+ *   **earned is not paid.** Completing a job must credit nothing: settlement
+ *   is released by an admin, and a job that pays itself would then be paid
+ *   twice. Money CFC has not released must never be withdrawable either, or a
+ *   pro is shown a figure they cannot take.
  */
 async function checkEarnings(
   base: string,
@@ -4638,13 +4659,6 @@ async function checkEarnings(
       assert.equal(noMoney.reason, "nothing-available");
     });
 
-    const freeLeft = (await (
-      await call("GET", "/pro/earnings/commission-free-remaining", undefined, proToken)
-    ).json()) as number;
-    check("a new pro has all 20 commission-free jobs left", () => {
-      assert.equal(freeLeft, 20);
-    });
-
     // -- complete one job ----------------------------------------------------
     const completeOne = async (idemSuffix: string) => {
       await call("PUT", "/pro/online", { online: true }, proToken);
@@ -4677,33 +4691,55 @@ async function checkEarnings(
         await call("POST", `/pro/jobs/${id}/complete`, {
           otp: booking?.completionOtp ?? "",
         }, proToken)
-      ).json()) as { ok?: boolean; earning?: { netPaise?: number } };
+      ).json()) as {
+        ok?: boolean;
+        earning?: {
+          grossPaise?: number;
+          gstPaise?: number;
+          cfcFeePaise?: number;
+          netPaise?: number;
+        };
+      };
       assert.equal(done.ok, true, `completion ${idemSuffix} failed`);
-      return { bookingId: id, netPaise: done.earning?.netPaise ?? 0 };
+      return {
+        bookingId: id,
+        grossPaise: done.earning?.grossPaise ?? 0,
+        gstPaise: done.earning?.gstPaise ?? 0,
+        cfcFeePaise: done.earning?.cfcFeePaise ?? 0,
+        netPaise: done.earning?.netPaise ?? 0,
+      };
     };
 
     const job1 = await completeOne("a");
 
     const credited = await ProLedger.find({ proId, kind: "credit" }).lean();
-    check("completing a job credits the pro's wallet", () => {
-      // Until this existed, completion froze a settlement onto the booking and
-      // nothing ever read it — the figure was computed, stored and orphaned.
-      assert.equal(credited.length, 1);
-      assert.equal(credited[0]?.amountPaise, job1.netPaise);
+    check("completing a job credits NOTHING to the wallet", () => {
+      /**
+       * The deliberate manual step, asserted from the money's side.
+       *
+       * Completion used to write the credit itself on a 48-hour timer with
+       * nobody in the loop. Settlement is now CFC's decision, so a completed
+       * job must leave the wallet untouched — if this ever regresses, every
+       * job pays itself again and the admin transfer pays it a second time.
+       */
+      assert.equal(credited.length, 0, "completion paid the pro with no admin release");
     });
 
-    check("the credit carries the 48-hour availability date", () => {
-      const hours =
-        ((credited[0]?.availableAt.getTime() ?? 0) - (credited[0]?.at.getTime() ?? 0)) /
-        3_600_000;
-      assert.equal(Math.round(hours), 48);
+    const frozen = await Booking.findById(job1.bookingId).lean();
+    check("completion freezes what the job is worth, unpaid", () => {
+      assert.equal(frozen?.settlement?.netPaise, job1.netPaise);
+      assert.equal(frozen?.settlement?.creditedPaise, 0);
     });
 
-    // -- the rule that matters: pending is not available ---------------------
+    // -- the rule that matters: owed is not available -------------------------
     const held = (await (
       await call("GET", "/pro/earnings/balance", undefined, proToken)
-    ).json()) as { availablePaise?: number; pendingPaise?: number; canWithdraw?: boolean };
-    check("money inside the 48-hour window is pending, not available", () => {
+    ).json()) as {
+      availablePaise?: number;
+      pendingPaise?: number;
+      canWithdraw?: boolean;
+    };
+    check("earned-but-unreleased money is pending, never available", () => {
       // Conflating them shows a pro money they cannot take, and the support
       // call arrives the moment they try.
       assert.equal(held.availablePaise, 0, "freshly earned money was withdrawable");
@@ -4714,19 +4750,28 @@ async function checkEarnings(
     const tooEarly = (await (
       await call("POST", "/pro/earnings/payout", { method: "bank" }, proToken)
     ).json()) as { ok?: boolean; reason?: string };
-    check("a payout cannot be requested against pending money", () => {
+    check("a payout cannot be requested against unreleased money", () => {
       assert.equal(tooEarly.ok, false);
     });
 
     const pending = (await (
       await call("GET", "/pro/earnings/pending", undefined, proToken)
-    ).json()) as { hoursRemaining?: number; overdue?: boolean; bookingReference?: string }[];
-    check("the pending screen says how long is left to wait", () => {
+    ).json()) as {
+      netPaise?: number;
+      dueAt?: string;
+      overdue?: boolean;
+      bookingReference?: string;
+    }[];
+    check("the pending screen names the job and when it is due", () => {
       // A pro looking at a completed job with no payment needs to know whether
       // to wait or to raise a ticket.
       assert.equal(pending.length, 1);
-      assert.ok((pending[0]?.hoursRemaining ?? 0) > 47);
+      assert.equal(pending[0]?.netPaise, job1.netPaise);
+      assert.ok(pending[0]?.bookingReference, "no booking reference on the row");
       assert.equal(pending[0]?.overdue, false);
+      const days =
+        (Date.parse(pending[0]?.dueAt ?? "") - Date.now()) / 86_400_000;
+      assert.ok(days > 4 && days <= 5, `due in ${days} days, expected ~5`);
     });
 
     // -- the summary and the chart must agree --------------------------------
@@ -4738,9 +4783,9 @@ async function checkEarnings(
     ).json()) as {
       netPaise?: number;
       grossPaise?: number;
+      gstPaise?: number;
       cfcFeePaise?: number;
       jobCount?: number;
-      commissionFreeJobs?: number;
     };
     const series = (await (
       await call("GET", "/pro/earnings/series?period=week", undefined, proToken)
@@ -4763,24 +4808,19 @@ async function checkEarnings(
       assert.equal(summary.jobCount, 2);
     });
 
-    check("gross, fee and net reconcile", () => {
+    check("gross, GST, fee and net reconcile", () => {
       // A settlement that does not add up is worse than a rupee.
       assert.equal(
-        (summary.grossPaise ?? 0) - (summary.cfcFeePaise ?? 0),
+        (summary.grossPaise ?? 0) - (summary.gstPaise ?? 0) - (summary.cfcFeePaise ?? 0),
         summary.netPaise,
       );
     });
 
-    check("both jobs are commission-free under the first-20 offer", () => {
-      assert.equal(summary.cfcFeePaise, 0);
-      assert.equal(summary.commissionFreeJobs, 2);
-    });
-
-    const freeAfter = (await (
-      await call("GET", "/pro/earnings/commission-free-remaining", undefined, proToken)
-    ).json()) as number;
-    check("the commission-free counter comes down as jobs complete", () => {
-      assert.equal(freeAfter, 18);
+    check("there is no free-jobs offer — both jobs are charged", () => {
+      // The onboarding offer is gone; the platform fee and GST apply from
+      // job 1, not just after the pro's twentieth.
+      assert.ok((summary.gstPaise ?? 0) > 0, "GST was not deducted");
+      assert.ok((summary.cfcFeePaise ?? 0) > 0, "the platform fee was not deducted");
     });
 
     const today = (await (
@@ -4797,40 +4837,132 @@ async function checkEarnings(
       assert.equal(badPeriod.status, 400);
     });
 
-    // -- a commission-charged job -------------------------------------------
-    // Pushed past the free 20 so the 15% actually applies.
-    await Pro.updateOne({ _id: proId }, { $set: { jobsCompleted: 25 } });
+    // -- a third job, and the deductions on it ------------------------------
     const charged = await completeOne("c");
 
-    check("past the first 20 jobs, 15% commission is charged", () => {
-      // Gross here is ₹2,000, so the fee is ₹300 and the net ₹1,700.
-      assert.equal(charged.netPaise, 170_000);
+    check("GST and the platform fee come off every job, from job 1", () => {
+      // Both computed on the same gross and never compounded on each other.
+      assert.equal(charged.gstPaise, Math.round((charged.grossPaise * 18) / 100));
+      assert.equal(charged.cfcFeePaise, Math.round((charged.grossPaise * 10) / 100));
+      assert.equal(
+        charged.netPaise,
+        charged.grossPaise - charged.gstPaise - charged.cfcFeePaise,
+      );
     });
 
-    const chargedRow = await ProLedger.findOne({
-      proId, bookingId: charged.bookingId, kind: "credit",
-    }).lean();
-    check("the ledger records the gross and the fee, not just the net", () => {
-      // A pro has to be able to see what was taken and why.
-      assert.equal(chargedRow?.grossPaise, 200_000);
-      assert.equal(chargedRow?.feePaise, 30_000);
-      assert.equal(chargedRow?.amountPaise, 170_000);
+    const owedAll = totalNet + charged.netPaise;
+
+    // -- the settlement queue, which is how money now moves -----------------
+    const queueBefore = (await (
+      await call("GET", "/admin/payouts/settlements/pending", undefined, adminToken)
+    ).json()) as {
+      rows?: {
+        proId: string;
+        pendingPaise: number;
+        maturedPaise: number;
+        jobCount: number;
+      }[];
+      totalPendingPaise?: number;
+      transferable?: boolean;
+    };
+    const mine = queueBefore.rows?.find((r) => r.proId === proId);
+    check("the admin settlement queue shows what each pro is owed", () => {
+      assert.ok(mine, "the pro is missing from the settlement queue");
+      assert.equal(mine?.pendingPaise, owedAll);
+      assert.equal(mine?.jobCount, 3);
+      // Nothing is five days old yet, so none of it is overdue.
+      assert.equal(mine?.maturedPaise, 0);
     });
 
-    // -- make it available, then pay out ------------------------------------
-    // Backdated rather than waiting 48 real hours.
-    await ProLedger.updateMany(
-      { proId, kind: "credit" },
-      { $set: { availableAt: new Date(Date.now() - 1000) } },
+    check("the queue reports whether a transfer could actually be sent", () => {
+      // RazorpayX is unkeyed in this deployment, and the queue says so rather
+      // than letting an operator believe a withdrawal would go out.
+      assert.equal(queueBefore.transferable, false);
+    });
+
+    const overPaid = await call(
+      "POST", `/admin/payouts/settlements/${proId}/transfer`,
+      { amountPaise: owedAll + 100 }, adminToken,
     );
+    check("releasing more than is owed is refused, not clamped", () => {
+      // An operator who typed an extra digit should be told, not watch a
+      // different figure get paid.
+      assert.equal(overPaid.status, 409);
+    });
+
+    const zeroPaid = await call(
+      "POST", `/admin/payouts/settlements/${proId}/transfer`,
+      { amountPaise: 0 }, adminToken,
+    );
+    check("releasing zero is refused", () => {
+      assert.equal(zeroPaid.status, 409);
+    });
+
+    // Edited down on purpose: the remainder must stay owed, not vanish.
+    const part = (await (
+      await call("POST", `/admin/payouts/settlements/${proId}/transfer`,
+        { amountPaise: job1.netPaise }, adminToken)
+    ).json()) as {
+      creditedPaise?: number;
+      jobsCovered?: number;
+      remainingPaise?: number;
+    };
+    check("an edited-down transfer releases only what was asked", () => {
+      assert.equal(part.creditedPaise, job1.netPaise);
+      assert.equal(part.jobsCovered, 1);
+      assert.equal(part.remainingPaise, owedAll - job1.netPaise);
+    });
+
+    const afterPart = (await (
+      await call("GET", "/pro/earnings/balance", undefined, proToken)
+    ).json()) as { availablePaise?: number; pendingPaise?: number };
+    check("the released part is withdrawable and the rest stays pending", () => {
+      // Released means released: holding it further would be two waits for
+      // one decision.
+      assert.equal(afterPart.availablePaise, job1.netPaise);
+      assert.equal(afterPart.pendingPaise, owedAll - job1.netPaise);
+    });
+
+    // The rest, so there is a full balance for the payout path below.
+    const restAmount = owedAll - job1.netPaise;
+    const rest = (await (
+      await call("POST", `/admin/payouts/settlements/${proId}/transfer`,
+        { amountPaise: restAmount }, adminToken)
+    ).json()) as { creditedPaise?: number; remainingPaise?: number };
+    check("the remainder can be released in a later transfer", () => {
+      assert.equal(rest.creditedPaise, restAmount);
+      assert.equal(rest.remainingPaise, 0);
+    });
+
+    const settledTwice = await call(
+      "POST", `/admin/payouts/settlements/${proId}/transfer`,
+      { amountPaise: 100 }, adminToken,
+    );
+    check("a pro with nothing outstanding cannot be settled again", () => {
+      // The guard against paying the same job twice.
+      assert.equal(settledTwice.status, 409);
+    });
 
     const ready = (await (
       await call("GET", "/pro/earnings/balance", undefined, proToken)
     ).json()) as { availablePaise?: number; pendingPaise?: number; canWithdraw?: boolean };
-    check("once the window passes the money becomes available", () => {
-      assert.equal(ready.availablePaise, totalNet + charged.netPaise);
+    check("once released, the whole amount is available to withdraw", () => {
+      assert.equal(ready.availablePaise, owedAll);
       assert.equal(ready.pendingPaise, 0);
       assert.equal(ready.canWithdraw, true);
+    });
+
+    const creditRows = await ProLedger.find({ proId, kind: "credit" }).lean();
+    check("releasing writes one ledger row per transfer, not per job", () => {
+      // Two transfers covering three jobs: the statement reads the way the
+      // pro's bank will, one sum per release rather than one per job. This is
+      // also what the retired unique index on (proId, bookingId) rejected —
+      // see the note in `models/pro-ledger.ts`.
+      assert.equal(creditRows.length, 2);
+      assert.equal(
+        creditRows.reduce((t, r) => t + r.amountPaise, 0),
+        owedAll,
+      );
     });
 
     const destinations = (await (
@@ -4910,19 +5042,39 @@ async function checkEarnings(
       assert.deepEqual(approveAgain.skipped, [requested.payoutId]);
     });
 
-    // -- a rejection has to give the money back -----------------------------
-    await ProLedger.updateMany(
-      { proId, kind: "credit" },
-      { $set: { availableAt: new Date(Date.now() - 1000) } },
+    // -- sending the transfer, which is the one unkeyed step ----------------
+    const unsent = await call(
+      "POST", `/admin/payouts/${requested.payoutId}/pay`, {}, adminToken,
     );
+    check("sending a payout answers 503 while RazorpayX is unkeyed", () => {
+      /**
+       * The honest failure, asserted so it stays honest.
+       *
+       * A stub that marked the payout `paid` here would be indistinguishable
+       * a week later from a transfer that genuinely went out — and the person
+       * it is taken from is the pro, who then cannot prove they were not
+       * paid. `services/razorpay.ts` is the only thing that touches the
+       * gateway and it refuses rather than pretending.
+       */
+      assert.equal(unsent.status, 409);
+    });
+
+    const stillApproved = await Payout.findById(requested.payoutId).lean();
+    check("a failed transfer keeps the payout approved, with the reason", () => {
+      // Not `failed`: that is what a rejection means, and a rejection hands
+      // the money back. This money has not moved in either direction.
+      assert.equal(stillApproved?.status, "approved");
+      assert.ok(stillApproved?.failureReason, "no reason recorded for the operator");
+      assert.equal(stillApproved?.paidAt, undefined);
+    });
+
+    // -- a rejection has to give the money back -----------------------------
     await Payout.updateOne({ _id: requested.payoutId }, { $set: { status: "paid" } });
 
-    // A fourth job, so there is a balance for the rejection path to return.
-    await completeOne("d");
-    await ProLedger.updateMany(
-      { proId, kind: "credit" },
-      { $set: { availableAt: new Date(Date.now() - 1000) } },
-    );
+    // A fourth job, released, so there is a balance for the rejection path.
+    const job4 = await completeOne("d");
+    await call("POST", `/admin/payouts/settlements/${proId}/transfer`,
+      { amountPaise: job4.netPaise }, adminToken);
     const second = (await (
       await call("POST", "/pro/earnings/payout", { method: "upi" }, proToken)
     ).json()) as { ok?: boolean; payoutId?: string; amountPaise?: number };
@@ -4977,8 +5129,9 @@ async function checkEarnings(
     const ledger = await ProLedger.find({ proId }).lean();
     check("the penalty is a new row, never an edit of an existing one", () => {
       assert.ok(ledger.some((r) => r.kind === "penalty" && r.amountPaise === -20_000));
-      // Every credit is still there, untouched.
-      assert.equal(ledger.filter((r) => r.kind === "credit").length, 4);
+      // Every credit is still there, untouched. Three releases: two for the
+      // first three jobs, one for the fourth.
+      assert.equal(ledger.filter((r) => r.kind === "credit").length, 3);
     });
 
     const wallet = (await (

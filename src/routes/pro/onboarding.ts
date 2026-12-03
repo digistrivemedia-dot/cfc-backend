@@ -11,8 +11,8 @@ import { ProWarning, type ProWarningDoc } from "../../models/pro-warning";
 import { proBalance } from "../../models/pro-ledger";
 import { getSettings } from "../../models/settings";
 import {
-  commissionFreeRemaining,
   earningsSummary,
+  pendingSettlementPaise,
 } from "../../services/earnings";
 import { Payout } from "../../services/payout";
 import { Service } from "../../models/catalog";
@@ -270,12 +270,15 @@ proOnboardingRouter.get("/profile", requireAuth, async (req, res) => {
   const actor = proActor(req);
   const pro = await loadPro(actor.id);
 
-  const [names, balance, settings, inFlight, summary, freeLeft, warnings] =
+  const [names, balance, pendingPaise, settings, inFlight, summary, warnings] =
     await Promise.all([
       Service.find({ _id: { $in: pro.serviceIds } })
         .select({ name: 1 })
         .lean<{ _id: string; name: string }[]>(),
       proBalance(pro._id),
+      // Owed but not released — read from the bookings, not the wallet. See
+      // the note on `/pro/earnings/balance`.
+      pendingSettlementPaise(pro._id),
       getSettings(),
       Payout.findOne({
         proId: pro._id,
@@ -284,7 +287,6 @@ proOnboardingRouter.get("/profile", requireAuth, async (req, res) => {
       // Lifetime, not a window: this is the profile's headline figure, and a
       // pro reading "total earned" means since they joined.
       earningsSummary(pro._id, "month"),
-      commissionFreeRemaining(pro._id),
       ProWarning.find({ proId: pro._id })
         .sort({ issuedAt: -1 })
         .lean<ProWarningDoc[]>(),
@@ -332,8 +334,9 @@ proOnboardingRouter.get("/profile", requireAuth, async (req, res) => {
       ifsc: pro.bank?.ifsc ?? null,
       upiId: pro.bank?.upiId ?? null,
       availablePaise: balance.availablePaise,
-      // Money from completed jobs that has not cleared the 48-hour window.
-      pendingPaise: balance.pendingPaise,
+      // Earned on completed jobs and **not in the wallet**: CFC has not
+      // released it yet. Never summed with `availablePaise`.
+      pendingPaise,
       minimumPaise: settings.payoutMinimumPaise,
       canWithdraw:
         balance.availablePaise > 0 &&
@@ -345,10 +348,10 @@ proOnboardingRouter.get("/profile", requireAuth, async (req, res) => {
     // -- how they are doing ------------------------------------------------
     performance: {
       grossPaise: summary.grossPaise,
+      gstPaise: summary.gstPaise,
       cfcFeePaise: summary.cfcFeePaise,
       netPaise: summary.netPaise,
       jobCount: summary.jobCount,
-      commissionFreeRemaining: freeLeft,
       warningCount: warnings.length,
     },
 

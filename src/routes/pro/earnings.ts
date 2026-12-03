@@ -1,16 +1,16 @@
 import { Router } from "express";
 import type { EarningsPeriod } from "@cfc/types";
-import { EARNINGS_PERIODS } from "@cfc/types";
+import { EARNINGS_PERIODS, SETTLEMENT_DAYS } from "@cfc/types";
 import { badRequest, forbidden } from "../../error";
 import { actorOf, requireAuth } from "../../middleware/auth";
 import { ProLedger, proBalance, type ProLedgerDoc } from "../../models/pro-ledger";
 import { getSettings } from "../../models/settings";
 import {
-  commissionFreeRemaining,
   earningsHistory,
   earningsSeries,
   earningsSummary,
-  pendingSettlements,
+  pendingSettlementPaise,
+  unsettledJobs,
 } from "../../services/earnings";
 import {
   Payout,
@@ -22,14 +22,16 @@ import {
 /**
  * Pro 19–25 — earnings and payouts.
  *
- * Two rules run through every response here.
- *
  * **Net, never gross.** The figure on a pro's screen has to be the figure that
  * reaches their bank, or they feel short-changed every single time.
  *
- * **GST is never a pro deduction.** It applies to the platform fee charged to
- * the customer, which is a different number. `PRO-OPEN-ITEMS` puts a figure on
- * getting this wrong: ₹270 out of each pro's pocket on a ₹1,500 job.
+ * Two deductions come off a pro's gross before it reaches their wallet: GST,
+ * fixed at `PRO_GST_BPS`, and CFC's platform fee, at whatever rate the admin
+ * has set (`Settings.platformFeeBps`). Both are shown on every figure here as
+ * named, separate lines — never folded together — so a pro who thinks too
+ * much was taken can see exactly what each deduction was on the job in
+ * question, and raise it against that figure rather than a single number
+ * they have to take on trust.
  */
 export const proEarningsRouter = Router();
 
@@ -61,33 +63,72 @@ proEarningsRouter.get("/history", async (req, res) => {
   res.json(await earningsHistory(actorOf(req).id));
 });
 
-proEarningsRouter.get("/commission-free-remaining", async (req, res) => {
-  res.json(await commissionFreeRemaining(actorOf(req).id));
-});
-
-/** Pro 25 — completed jobs whose money has not arrived yet. */
+/**
+ * Pro 25 — completed jobs CFC has not paid yet.
+ *
+ * Read from the bookings, not the wallet: these jobs have no wallet row at
+ * all until CFC releases them. `dueAt` is the quoted expectation and
+ * `overdue` means it has passed — which is a real grievance the pro is
+ * entitled to raise, so it is on the row rather than left for them to work
+ * out from a date.
+ *
+ * **Oldest first, overdue at the top**, for the same reason.
+ */
 proEarningsRouter.get("/pending", async (req, res) => {
-  res.json(await pendingSettlements(actorOf(req).id));
+  const jobs = await unsettledJobs(actorOf(req).id);
+
+  const rows = jobs.map((j) => ({
+    bookingId: j.bookingId,
+    bookingReference: j.bookingReference,
+    // What is still owed on the job, which is not `netPaise` once a
+    // part-settlement has been released against it.
+    netPaise: j.owedPaise,
+    grossPaise: j.grossPaise,
+    gstPaise: j.gstPaise,
+    cfcFeePaise: j.cfcFeePaise,
+    completedAt: j.completedAt.toISOString(),
+    dueAt: j.dueAt.toISOString(),
+    overdue: j.matured,
+    settlementDays: SETTLEMENT_DAYS,
+  }));
+
+  rows.sort((a, b) => {
+    if (a.overdue !== b.overdue) return a.overdue ? -1 : 1;
+    return Date.parse(a.completedAt) - Date.parse(b.completedAt);
+  });
+
+  res.json(rows);
 });
 
 /**
  * Pro 24 — the payout balance.
  *
- * `available` and `pending` are reported **separately and never summed**.
- * Conflating them shows a pro money they cannot take, and the support call
- * arrives the moment they try.
+ * Three figures, and the reason they are separate is that conflating any two
+ * of them shows a pro money they cannot take:
+ *
+ *   `availablePaise`  in the wallet, withdrawable now
+ *   `heldPaise`       in the wallet but still dated forward (legacy rows only)
+ *   `pendingPaise`    **not in the wallet** — earned, owed, awaiting CFC
+ *
+ * The last one is the new one and the one most easily got wrong. It is not a
+ * timer running down: CFC releases settlements by hand, so the screen says
+ * "within N days" and never "available in N days".
  */
 proEarningsRouter.get("/balance", async (req, res) => {
   const proId = actorOf(req).id;
-  const [{ availablePaise, pendingPaise }, settings, inFlight] = await Promise.all([
-    proBalance(proId),
-    getSettings(),
-    Payout.findOne({ proId, status: { $in: ["pending", "approved"] } }).lean(),
-  ]);
+  const [{ availablePaise, heldPaise }, pendingPaise, settings, inFlight] =
+    await Promise.all([
+      proBalance(proId),
+      pendingSettlementPaise(proId),
+      getSettings(),
+      Payout.findOne({ proId, status: { $in: ["pending", "approved"] } }).lean(),
+    ]);
 
   res.json({
     availablePaise,
+    heldPaise,
     pendingPaise,
+    settlementDays: SETTLEMENT_DAYS,
     // Zero means no threshold is shown, rather than one being invented. See
     // the note on the settings field.
     minimumPaise: settings.payoutMinimumPaise,
@@ -159,6 +200,7 @@ proEarningsRouter.get("/ledger", async (req, res) => {
       amountPaise: r.amountPaise,
       at: r.at.toISOString(),
       grossPaise: r.grossPaise,
+      gstPaise: r.gstPaise,
       // A ₹0 CFC fee renders as ₹0 with its reason, never blank — a blank is
       // indistinguishable from data that failed to load.
       feePaise: r.feePaise,

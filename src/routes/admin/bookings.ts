@@ -160,11 +160,18 @@ async function buildDetail(doc: BookingDoc): Promise<BookingDetail> {
       ...(e.forced ? { forced: true } : {}),
     })),
     // Read from the frozen breakdown, never recomputed from current pricing —
-    // §4.1, the reason a fee change must not rewrite old invoices.
+    // §4.1, the reason a fee change must not rewrite old invoices. Zero on
+    // every booking placed after the platform fee stopped being added to the
+    // customer's bill.
     platformFeePaise: doc.breakdown.platformFeePaise,
     // CGST + SGST. `BookingDetail` carries one GST figure; the breakdown keeps
     // them apart because the tax invoice has to show both lines.
     gstPaise: doc.breakdown.cgstPaise + doc.breakdown.sgstPaise,
+    // The real deduction now — taken from the pro's own settlement, not the
+    // customer's invoice. See the type's own comment for why these are a
+    // different pocket from the two fields above.
+    proGstPaise: doc.settlement?.gstPaise ?? 0,
+    proPlatformFeePaise: doc.settlement?.cfcFeePaise ?? 0,
     proPayoutPaise: doc.settlement?.netPaise ?? 0,
     paymentMethod: doc.paymentMethod,
     paid: doc.paid,

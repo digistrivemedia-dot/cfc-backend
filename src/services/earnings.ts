@@ -1,11 +1,17 @@
-import type { EarningsPeriod } from "@cfc/types";
-import { COMMISSION_FREE_JOBS } from "@cfc/types";
-import { ProLedger, PAYOUT_WINDOW_HOURS, type ProLedgerDoc } from "../models/pro-ledger";
+import type {
+  EarningsPeriod,
+  ProSettlementQueueRow,
+  SettlementTransferResult,
+} from "@cfc/types";
+import { SETTLEMENT_DAYS } from "@cfc/types";
+import { ProLedger, proBalance } from "../models/pro-ledger";
+import { Booking, type BookingDoc } from "../models/booking";
 import { Pro, type ProDoc } from "../models/pro";
+import { notify } from "../models/notification";
 import { newId } from "../models/id";
 
 /**
- * Pro 19–25 — what a pro earned, and when they can take it.
+ * Pro 19–25 and Admin 16 — what a pro earned, and when they are paid it.
  *
  * **One function owns each period's cutoff**, and that is the whole reason this
  * module exists rather than each route computing its own window.
@@ -15,7 +21,21 @@ import { newId } from "../models/id";
  * pro's own income.** Both windows were defensible, which was exactly the
  * problem. A chart that does not add up to the figure above it destroys trust
  * in both numbers.
+ *
+ * ## Earned is not paid
+ *
+ * The same rule applies to the two halves of this file, which must not be
+ * confused. `earningsSummary` and friends read the **ledger** — money the pro
+ * already holds. `unsettledJobs` and `settlementQueue` read the **bookings** —
+ * money CFC owes and has not released. Completing a job moves nothing; an
+ * admin releasing it does, through `settlePro`, and that is the only path
+ * into the ledger for job money.
  */
+
+/** Paise as whole rupees, for a notification or a refusal a human reads. */
+function rupees(paise: number): string {
+  return `₹${Math.round(paise / 100).toLocaleString("en-IN")}`;
+}
 
 /**
  * The start of a period. **The single source.**
@@ -42,13 +62,30 @@ export function cutoffFor(period: EarningsPeriod): Date {
   return d;
 }
 
-/** Credits only — a penalty is not an earning, and a payout is not income. */
-function creditFilter(proId: string, from?: Date) {
-  return {
+/**
+ * Jobs this pro finished, newest first, optionally since a cutoff.
+ *
+ * **The source for everything a pro is shown about their earnings.** Read
+ * from the completed bookings, not the wallet, and that distinction is the
+ * point: "you earned ₹8,000 this week" has to mean the work they did. Reading
+ * the wallet would report ₹0 to a pro who finished six jobs an admin has not
+ * released yet — their own screen calling them idle for the platform's
+ * scheduling.
+ *
+ * It is also the only source that can be **per job** at all. A release covers
+ * several jobs in one ledger row, so the transaction history (Pro 23) cannot
+ * be built from the wallet without inventing a per-job split that nothing
+ * recorded.
+ */
+export async function settledJobs(proId: string, from?: Date): Promise<BookingDoc[]> {
+  return Booking.find({
     proId,
-    kind: "credit" as const,
-    ...(from ? { at: { $gte: from } } : {}),
-  };
+    status: "completed",
+    settlement: { $ne: null },
+    ...(from ? { completedAt: { $gte: from } } : {}),
+  })
+    .sort({ completedAt: -1 })
+    .lean<BookingDoc[]>();
 }
 
 export async function earningsSummary(
@@ -56,21 +93,19 @@ export async function earningsSummary(
   period: EarningsPeriod,
 ): Promise<{
   grossPaise: number;
+  gstPaise: number;
   cfcFeePaise: number;
   netPaise: number;
   jobCount: number;
-  commissionFreeJobs: number;
 }> {
-  const rows = await ProLedger.find(
-    creditFilter(proId, cutoffFor(period)),
-  ).lean<ProLedgerDoc[]>();
+  const rows = await settledJobs(proId, cutoffFor(period));
 
   return {
-    grossPaise: rows.reduce((t, r) => t + (r.grossPaise ?? 0), 0),
-    cfcFeePaise: rows.reduce((t, r) => t + (r.feePaise ?? 0), 0),
-    netPaise: rows.reduce((t, r) => t + r.amountPaise, 0),
+    grossPaise: rows.reduce((t, r) => t + (r.settlement?.grossPaise ?? 0), 0),
+    gstPaise: rows.reduce((t, r) => t + (r.settlement?.gstPaise ?? 0), 0),
+    cfcFeePaise: rows.reduce((t, r) => t + (r.settlement?.cfcFeePaise ?? 0), 0),
+    netPaise: rows.reduce((t, r) => t + (r.settlement?.netPaise ?? 0), 0),
     jobCount: rows.length,
-    commissionFreeJobs: rows.filter((r) => (r.feePaise ?? 0) === 0).length,
   };
 }
 
@@ -88,7 +123,7 @@ export async function earningsSeries(
   period: EarningsPeriod,
 ): Promise<{ day: string; netPaise: number; jobs: number }[]> {
   const cutoff = cutoffFor(period);
-  const rows = await ProLedger.find(creditFilter(proId, cutoff)).lean<ProLedgerDoc[]>();
+  const rows = await settledJobs(proId, cutoff);
 
   const buckets = new Map<string, { netPaise: number; jobs: number }>();
   const cursor = new Date(cutoff);
@@ -99,9 +134,11 @@ export async function earningsSeries(
   }
 
   for (const row of rows) {
-    const bucket = buckets.get(row.at.toDateString());
+    const when = row.completedAt ?? row.settlement?.at;
+    if (!when) continue;
+    const bucket = buckets.get(when.toDateString());
     if (bucket) {
-      bucket.netPaise += row.amountPaise;
+      bucket.netPaise += row.settlement?.netPaise ?? 0;
       bucket.jobs += 1;
     }
   }
@@ -125,158 +162,337 @@ export async function earningsSeries(
   });
 }
 
-/** Every settled job, newest first. Pro 23. */
+/**
+ * Every completed job, newest first. Pro 23.
+ *
+ * One row per job, which is only possible from the bookings: a release covers
+ * several jobs in a single wallet row, so this read the wallet and would now
+ * show one line per *transfer* on a screen whose whole purpose is per-job
+ * reconciliation.
+ *
+ * `paid` is carried so the screen can distinguish work that has been settled
+ * from work still owed, without a second request.
+ */
 export async function earningsHistory(proId: string): Promise<
   {
     bookingId: string;
+    bookingReference: string;
     grossPaise: number;
+    gstPaise: number;
     cfcFeePaise: number;
     cfcFeeBps: number;
-    commissionFree: boolean;
     netPaise: number;
     completedAt: string;
+    paid: boolean;
   }[]
 > {
-  const rows = await ProLedger.find(creditFilter(proId))
-    .sort({ at: -1 })
-    .lean<ProLedgerDoc[]>();
+  const rows = await settledJobs(proId);
 
   return rows.map((r) => {
-    const gross = r.grossPaise ?? 0;
-    const fee = r.feePaise ?? 0;
+    const s = r.settlement;
+    const gross = s?.grossPaise ?? 0;
+    const fee = s?.cfcFeePaise ?? 0;
+    const net = s?.netPaise ?? 0;
     return {
-      bookingId: r.bookingId ?? "",
+      bookingId: r._id,
+      bookingReference: r.reference,
       grossPaise: gross,
+      gstPaise: s?.gstPaise ?? 0,
       cfcFeePaise: fee,
-      // Derived from what was actually charged rather than from the current
-      // rate, so a historical row keeps the rate it was settled at.
-      cfcFeeBps: gross > 0 ? Math.round((fee / gross) * 10_000) : 0,
-      commissionFree: fee === 0,
-      netPaise: r.amountPaise,
-      completedAt: r.at.toISOString(),
+      // The rate frozen on the job, so a historical row keeps what it was
+      // actually charged even after an admin changes the setting.
+      cfcFeeBps: s?.cfcFeeBps ?? (gross > 0 ? Math.round((fee / gross) * 10_000) : 0),
+      netPaise: net,
+      completedAt: (r.completedAt ?? s?.at ?? new Date()).toISOString(),
+      paid: (s?.creditedPaise ?? 0) >= net && net > 0,
     };
   });
 }
 
-/**
- * Pro 25 — jobs done where the money has not arrived yet.
- *
- * "Pending" means inside the 48-hour window, which is the only reason a
- * completed job's money is not in the pro's account. Saying so is the point of
- * the screen: a pro looking at a completed job with no payment needs to know
- * whether to wait or to raise a ticket.
- *
- * **Overdue rows sort first.** Past 48 hours the pro is owed money against a
- * stated commitment, and that is the platform's failure rather than a rounding
- * detail — so it goes to the top rather than being buried in date order.
- */
-export async function pendingSettlements(proId: string): Promise<
-  {
-    bookingId: string;
-    bookingReference: string;
-    netPaise: number;
-    grossPaise: number;
-    cfcFeePaise: number;
-    completedAt: string;
-    hoursRemaining: number;
-    overdue: boolean;
-  }[]
-> {
-  const now = Date.now();
-
-  // Anything still inside its window, plus anything whose window has passed
-  // without a payout — the second group is what "overdue" means.
-  const rows = await ProLedger.find({
-    proId,
-    kind: "credit",
-    at: { $gte: new Date(now - 14 * 24 * 3_600_000) },
-  })
-    .sort({ at: -1 })
-    .lean<ProLedgerDoc[]>();
-
-  const out = rows
-    .filter((r) => r.availableAt.getTime() > now - 24 * 3_600_000)
-    .map((r) => {
-      const hoursRemaining =
-        Math.round(((r.availableAt.getTime() - now) / 3_600_000) * 10) / 10;
-      return {
-        bookingId: r.bookingId ?? "",
-        bookingReference: r.bookingReference ?? r.label,
-        netPaise: r.amountPaise,
-        grossPaise: r.grossPaise ?? 0,
-        cfcFeePaise: r.feePaise ?? 0,
-        completedAt: r.at.toISOString(),
-        hoursRemaining,
-        overdue: hoursRemaining < 0,
-      };
-    });
-
-  // Overdue first, then soonest to clear.
-  out.sort((a, b) => {
-    if (a.overdue !== b.overdue) return a.overdue ? -1 : 1;
-    return a.hoursRemaining - b.hoursRemaining;
-  });
-
-  return out;
+/** When a job's money is due, by the quoted expectation. */
+function dueAt(completedAt: Date): Date {
+  return new Date(completedAt.getTime() + SETTLEMENT_DAYS * 86_400_000);
 }
 
 /**
- * How many commission-free jobs are left.
+ * One completed job with money still owed on it.
  *
- * Zero means the offer is over and the banner disappears — a "0 free jobs
- * remaining" badge is worse than none.
+ * `owedPaise` is `netPaise` less whatever has already been released, so a job
+ * part-paid by an edited-down transfer reports only the remainder.
  */
-export async function commissionFreeRemaining(proId: string): Promise<number> {
-  const pro = await Pro.findById(proId).select({ jobsCompleted: 1 }).lean<
-    Pick<ProDoc, "jobsCompleted">
-  >();
-  return Math.max(0, COMMISSION_FREE_JOBS - (pro?.jobsCompleted ?? 0));
-}
-
-/**
- * Credits a completed job to the pro's wallet.
- *
- * Called from completion. **Idempotent** by a unique index on
- * (proId, bookingId, kind: credit) — a retried completion must not pay twice,
- * and that guard belongs in the database rather than in a check that can race.
- */
-export async function creditJob(input: {
-  proId: string;
+export interface UnsettledJob {
   bookingId: string;
   bookingReference: string;
-  grossPaise: number;
-  cfcFeePaise: number;
+  proId: string;
   netPaise: number;
+  creditedPaise: number;
+  owedPaise: number;
+  grossPaise: number;
+  gstPaise: number;
+  cfcFeePaise: number;
   completedAt: Date;
-}): Promise<void> {
-  try {
-    await ProLedger.create({
-      _id: newId("ple"),
-      proId: input.proId,
-      kind: "credit",
-      label: input.bookingReference,
-      amountPaise: input.netPaise,
-      grossPaise: input.grossPaise,
-      feePaise: input.cfcFeePaise,
-      bookingId: input.bookingId,
-      bookingReference: input.bookingReference,
-      // The agreement's 48-hour auto-transfer window, stored rather than
-      // recomputed per query.
-      availableAt: new Date(
-        input.completedAt.getTime() + PAYOUT_WINDOW_HOURS * 3_600_000,
-      ),
-      at: input.completedAt,
-    });
-  } catch (err) {
-    // A duplicate key means this job was already credited, which is exactly
-    // what the index is for. Anything else is a real failure.
-    if (
-      err !== null &&
-      typeof err === "object" &&
-      (err as { code?: number }).code === 11000
-    ) {
-      return;
-    }
-    throw err;
+  dueAt: Date;
+  /** Past the quoted `SETTLEMENT_DAYS`. The pro is waiting longer than promised. */
+  matured: boolean;
+}
+
+/**
+ * Every completed job with money still owed, oldest first.
+ *
+ * **The single source for "what CFC owes".** The admin queue, the pro's
+ * pending screen and the allocation inside `settlePro` all read this, so
+ * there is no second definition of owed that could drift from it —
+ * `PRO-OPEN-ITEMS` 4.4 records what that costs: two defensible windows showed
+ * a ₹1,205 disagreement about one pro's own income on a single screen.
+ *
+ * Oldest first because that is both the fair order to pay in and the order
+ * `settlePro` consumes when an admin releases less than the full amount.
+ */
+export async function unsettledJobs(proId?: string): Promise<UnsettledJob[]> {
+  const rows = await Booking.find({
+    ...(proId === undefined ? {} : { proId }),
+    status: "completed",
+    settlement: { $ne: null },
+  })
+    .sort({ completedAt: 1 })
+    .lean<BookingDoc[]>();
+
+  const now = Date.now();
+
+  return rows
+    .flatMap((b) => {
+      const s = b.settlement;
+      // A completed booking with no frozen settlement predates settlement
+      // being recorded at all; there is no figure to owe against.
+      if (!s || b.proId === null) return [];
+
+      const credited = s.creditedPaise ?? 0;
+      const owed = s.netPaise - credited;
+      // Fully released, or released beyond the owed figure by a correction.
+      if (owed <= 0) return [];
+
+      const completedAt = b.completedAt ?? s.at;
+      const due = dueAt(completedAt);
+
+      return [
+        {
+          bookingId: b._id,
+          bookingReference: b.reference,
+          proId: b.proId,
+          netPaise: s.netPaise,
+          creditedPaise: credited,
+          owedPaise: owed,
+          grossPaise: s.grossPaise,
+          gstPaise: s.gstPaise,
+          cfcFeePaise: s.cfcFeePaise,
+          completedAt,
+          dueAt: due,
+          matured: due.getTime() <= now,
+        },
+      ];
+    })
+    .sort((a, b) => a.completedAt.getTime() - b.completedAt.getTime());
+}
+
+/**
+ * Admin — every pro CFC owes money to, worst-waited first.
+ *
+ * `maturedPaise` is split out from `pendingPaise` rather than filtered on,
+ * because an admin working this queue needs both: the matured figure is what
+ * is late against the quoted five days, and the total is what a Transfer
+ * would actually release.
+ */
+export async function settlementQueue(): Promise<ProSettlementQueueRow[]> {
+  const jobs = await unsettledJobs();
+  if (jobs.length === 0) return [];
+
+  const byPro = new Map<string, UnsettledJob[]>();
+  for (const job of jobs) {
+    const list = byPro.get(job.proId);
+    if (list) list.push(job);
+    else byPro.set(job.proId, [job]);
   }
+
+  const pros = await Pro.find({ _id: { $in: [...byPro.keys()] } })
+    .select({ name: 1 })
+    .lean<Pick<ProDoc, "_id" | "name">[]>();
+  const nameOf = new Map(pros.map((p) => [p._id, p.name]));
+
+  const rows = await Promise.all(
+    [...byPro.entries()].map(async ([proId, list]) => {
+      const { availablePaise } = await proBalance(proId);
+      return {
+        proId,
+        proName: nameOf.get(proId) ?? proId,
+        pendingPaise: list.reduce((t, j) => t + j.owedPaise, 0),
+        maturedPaise: list
+          .filter((j) => j.matured)
+          .reduce((t, j) => t + j.owedPaise, 0),
+        jobCount: list.length,
+        // `list` is oldest-first out of `unsettledJobs`.
+        oldestCompletedAt: (list[0]?.completedAt ?? new Date()).toISOString(),
+        walletAvailablePaise: availablePaise,
+      };
+    }),
+  );
+
+  // Longest wait at the top: that pro is the one with a grievance.
+  return rows.sort(
+    (a, b) => Date.parse(a.oldestCompletedAt) - Date.parse(b.oldestCompletedAt),
+  );
+}
+
+/** What CFC owes one pro across every job, for their own screens. */
+export async function pendingSettlementPaise(proId: string): Promise<number> {
+  const jobs = await unsettledJobs(proId);
+  return jobs.reduce((t, j) => t + j.owedPaise, 0);
+}
+
+export type SettleResult =
+  | { ok: true; result: SettlementTransferResult }
+  | { ok: false; reason: string };
+
+/**
+ * Admin — release money into a pro's wallet.
+ *
+ * **The only thing that pays a pro.** Completing a job freezes what it is
+ * worth and nothing more; an operator decides when, and how much, actually
+ * moves. `SETTLEMENT_DAYS` is the expectation quoted to the pro, not a gate —
+ * an admin may release early, which is the whole reason the step is manual.
+ *
+ * ## Allocation, and why the amount is allowed to be short
+ *
+ * `amountPaise` defaults to everything owed but may be edited down. It is
+ * consumed **oldest job first**, advancing each job's `creditedPaise` until
+ * the amount runs out; whatever is left unpaid stays on the remaining jobs and
+ * comes back in the next batch. So an edited-down transfer defers money, it
+ * never writes it off — there is no path here that makes an owed rupee
+ * disappear.
+ *
+ * ## Why each job is claimed conditionally
+ *
+ * Every increment is guarded on the `creditedPaise` the allocation was
+ * computed against. Two operators working the queue at once, or one
+ * double-tapping Transfer, therefore cannot release the same money twice: the
+ * second write matches nothing and that job is skipped rather than paid again.
+ * The ledger row is written for what was *actually* claimed, so the wallet can
+ * never exceed what the jobs recorded.
+ */
+export async function settlePro(input: {
+  proId: string;
+  amountPaise: number;
+  /** Admin name, for the pro's statement and the audit trail. */
+  by: string;
+}): Promise<SettleResult> {
+  const { proId, amountPaise } = input;
+
+  if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
+    return { ok: false, reason: "Enter an amount greater than zero." };
+  }
+
+  const pro = await Pro.findById(proId).lean<ProDoc>();
+  if (!pro) return { ok: false, reason: "That account no longer exists." };
+
+  const jobs = await unsettledJobs(proId);
+  const owed = jobs.reduce((t, j) => t + j.owedPaise, 0);
+
+  if (owed <= 0) {
+    return { ok: false, reason: "There is nothing outstanding for this pro." };
+  }
+  if (amountPaise > owed) {
+    // Refused rather than clamped. An operator who typed one digit too many
+    // should see that, not watch the platform quietly pay a different figure.
+    return {
+      ok: false,
+      reason: `That is more than the ${rupees(owed)} outstanding.`,
+    };
+  }
+
+  let remaining = amountPaise;
+  let claimed = 0;
+  let jobsCovered = 0;
+
+  for (const job of jobs) {
+    if (remaining <= 0) break;
+    const take = Math.min(remaining, job.owedPaise);
+
+    // Guarded on the figure this allocation was computed against. A booking
+    // settled before `creditedPaise` existed on the schema has the field
+    // genuinely absent rather than 0 — `{ creditedPaise: 0 }` does not match
+    // a missing field in Mongo, so without the `$exists` branch the guard
+    // silently failed on every such row forever, and the loop fell through
+    // to crediting a *later* job instead of the one actually being released.
+    const updated = await Booking.updateOne(
+      {
+        _id: job.bookingId,
+        ...(job.creditedPaise === 0
+          ? {
+              $or: [
+                { "settlement.creditedPaise": 0 },
+                { "settlement.creditedPaise": { $exists: false } },
+              ],
+            }
+          : { "settlement.creditedPaise": job.creditedPaise }),
+      },
+      { $inc: { "settlement.creditedPaise": take } },
+    );
+
+    // Someone else released this job between the read and the write. Leave it
+    // to them and move on; the amount simply covers fewer jobs.
+    if (updated.modifiedCount !== 1) continue;
+
+    remaining -= take;
+    claimed += take;
+    jobsCovered += 1;
+  }
+
+  if (claimed <= 0) {
+    return {
+      ok: false,
+      reason: "Those jobs were just settled by someone else. Reload the queue.",
+    };
+  }
+
+  /**
+   * One row for the transfer, not one per job.
+   *
+   * It is a single decision moving a single sum, and the pro's statement
+   * should read the way their bank will. The per-job breakdown stays on the
+   * bookings, which the admin settlement view reads.
+   */
+  await ProLedger.create({
+    _id: newId("ple"),
+    proId,
+    kind: "credit",
+    label:
+      jobsCovered === 1
+        ? `Settlement — 1 job, released by ${input.by}`
+        : `Settlement — ${jobsCovered} jobs, released by ${input.by}`,
+    amountPaise: claimed,
+    // Released means released. Holding it further would be two waits for one
+    // decision — see the note on `availableAt`.
+    availableAt: new Date(),
+    at: new Date(),
+  });
+
+  await notify({
+    role: "pro",
+    to: proId,
+    kind: "payout",
+    title: "Earnings credited",
+    body: `${rupees(claimed)} has been added to your wallet${
+      jobsCovered === 1 ? "" : ` for ${jobsCovered} jobs`
+    }. You can withdraw it now.`,
+    href: "/earnings",
+  });
+
+  return {
+    ok: true,
+    result: {
+      proId,
+      creditedPaise: claimed,
+      jobsCovered,
+      remainingPaise: owed - claimed,
+    },
+  };
 }

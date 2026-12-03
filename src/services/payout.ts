@@ -2,6 +2,7 @@ import { Schema, model } from "mongoose";
 import { ProLedger, proBalance } from "../models/pro-ledger";
 import { Pro, type ProDoc } from "../models/pro";
 import { open as unseal } from "../auth/secret-box";
+import * as razorpay from "./razorpay";
 import { newId } from "../models/id";
 import { notify } from "../models/notification";
 
@@ -12,17 +13,21 @@ function rupees(paise: number): string {
 import { getSettings } from "../models/settings";
 
 /**
- * Payouts. Pro 24, Admin 18.
+ * Payouts — a pro taking money **out of their wallet**. Pro 24, Admin 18.
  *
- * The agreement: *"Daily payout option; auto-transfer to bank/UPI within 48
- * hours of completion."* So a payout is a **request against a settled
- * balance**, not an instant transfer — and the wording matters as much as the
- * mechanism.
+ * Not to be confused with settlement, which is how money gets *into* the
+ * wallet: CFC releases a completed job's earnings by hand (`settlePro`), and
+ * only then is there a balance to withdraw. This file is the second half of
+ * that journey, wallet → bank.
+ *
+ * So a payout is a **request against a balance CFC has already released**,
+ * never an instant transfer, and the wording matters as much as the mechanism.
  *
  * **"Requested", never "paid".** Claiming a completed transfer when it was only
  * initiated produces a support call the moment the pro checks their bank, and
- * costs more trust than the delay itself. Status moves to `paid` only when a
- * transfer actually settles, which needs Razorpay keys (§7.1).
+ * costs more trust than the delay itself. Status moves to `paid` only when
+ * RazorpayX actually accepts the transfer — see `services/razorpay.ts`, which
+ * answers 503 until keys exist rather than letting anything mark itself paid.
  */
 
 export interface PayoutDoc {
@@ -145,8 +150,10 @@ export async function requestPayout(
     amountPaise: availablePaise,
     method,
     destinationLast4,
-    // 24 hours is inside the agreement's 48, so this under-promises rather
-    // than over-promising. It is an expectation, not a guarantee.
+    // A bank transfer, once an admin has sent it, is same-day to next-day.
+    // An expectation, not a guarantee — and distinct from the settlement
+    // window, which is about getting money into the wallet in the first
+    // place and has already happened by the time a pro can withdraw.
     expectedBy: new Date(Date.now() + 24 * 3_600_000).toISOString(),
   };
 }
@@ -179,16 +186,116 @@ export async function approvePayouts(
         to: claimed.proId,
         kind: "payout",
         title: "Payout approved",
-        // "Approved", never "paid": the transfer is what pays them, and the
-        // agreement gives it 48 hours. Saying paid here is a promise the
-        // platform has not kept yet.
-        body: `${rupees(claimed.amountPaise)} approved. It reaches your account within 48 hours.`,
+        // "Approved", never "paid": the transfer is a separate step and has
+        // not happened yet. Saying paid here is a promise the platform has
+        // not kept, discoverable by the pro checking their bank.
+        body: `${rupees(claimed.amountPaise)} approved and queued for transfer to your account.`,
         href: "/payouts",
       });
     } else skipped.push(id);
   }
 
   return { approved, skipped };
+}
+
+/**
+ * Admin 18 — actually send an approved payout to the pro's bank.
+ *
+ * The money leaves CFC's RazorpayX account here, which is why this is its own
+ * step rather than folded into approval: approving is an operator's decision,
+ * sending is an irreversible transfer, and collapsing the two would make a
+ * mis-click unrecoverable.
+ *
+ * Guarded on `approved`, so a double-tap cannot send twice. On failure the
+ * payout keeps its `approved` status and records why — **it is not marked
+ * failed**, because the money has not gone back to the pro's wallet and
+ * `failed` is the state `rejectPayout` uses to mean exactly that. An operator
+ * can retry once the cause is fixed.
+ */
+export async function payPayout(
+  payoutId: string,
+): Promise<{ ok: true; providerPayoutId: string } | { ok: false; reason: string }> {
+  const payout = await Payout.findOne({
+    _id: payoutId,
+    status: "approved",
+  }).lean<PayoutDoc>();
+
+  if (!payout) {
+    return {
+      ok: false,
+      reason: "That payout is not approved, or has already been sent.",
+    };
+  }
+
+  const pro = await Pro.findById(payout.proId).lean<ProDoc>();
+  if (!pro?.bank) {
+    return { ok: false, reason: "That pro has no bank details on file." };
+  }
+
+  // Opened only here, for the transfer itself — see the note on
+  // `accountNumberForTransfer`.
+  const accountNumber =
+    payout.method === "bank"
+      ? ((await accountNumberForTransfer(payout.proId)) ?? undefined)
+      : undefined;
+
+  if (payout.method === "bank" && accountNumber === undefined) {
+    return { ok: false, reason: "That pro's account number could not be read." };
+  }
+
+  let result;
+  try {
+    result = await razorpay.send({
+      reference: payout._id,
+      amountPaise: payout.amountPaise,
+      mode: payout.method,
+      beneficiaryName: pro.bank.accountName,
+      ...(accountNumber === undefined ? {} : { accountNumber }),
+      ...(pro.bank.ifsc ? { ifsc: pro.bank.ifsc } : {}),
+      ...(pro.bank.upiId ? { upiId: pro.bank.upiId } : {}),
+    });
+  } catch (err) {
+    const reason =
+      err instanceof Error ? err.message : "The transfer could not be sent.";
+    // Recorded on the row so an operator sees why without reading a log, and
+    // so a pro asking support gets an answer. Status stays `approved`.
+    await Payout.updateOne(
+      { _id: payout._id, status: "approved" },
+      { $set: { failureReason: reason } },
+    );
+    return { ok: false, reason };
+  }
+
+  const sent = await Payout.findOneAndUpdate(
+    { _id: payout._id, status: "approved" },
+    {
+      $set: { status: "paid", paidAt: new Date() },
+      $unset: { failureReason: "" },
+    },
+  ).lean<PayoutDoc>();
+
+  // The transfer went out but someone else already moved the row. Reported
+  // rather than swallowed: the money is gone and the record has to be
+  // reconciled by hand.
+  if (!sent) {
+    return {
+      ok: false,
+      reason: `Transfer ${result.providerPayoutId} was sent but the payout record had already changed. Reconcile this by hand.`,
+    };
+  }
+
+  await notify({
+    role: "pro",
+    to: payout.proId,
+    kind: "payout",
+    title: "Payout sent",
+    body: `${rupees(payout.amountPaise)} is on its way to your ${
+      payout.method === "upi" ? "UPI" : "bank account"
+    }.`,
+    href: "/payouts",
+  });
+
+  return { ok: true, providerPayoutId: result.providerPayoutId };
 }
 
 /**

@@ -16,7 +16,6 @@ import { Customer } from "../../models/customer";
 import { Pro, ratingOf, type ProDoc } from "../../models/pro";
 import { Review } from "../../models/review";
 import { Service, SubCategory, Category } from "../../models/catalog";
-import { ProLedger } from "../../models/pro-ledger";
 
 /**
  * Admin 38–42 — reports.
@@ -173,9 +172,25 @@ adminReportsRouter.get("/pro-performance", async (_req, res) => {
       { $match: { proId: { $in: ids } } },
       { $group: { _id: { pro: "$proId", status: "$status" }, count: { $sum: 1 } } },
     ]),
-    ProLedger.aggregate<{ _id: string; total: number }>([
-      { $match: { proId: { $in: ids }, kind: "credit" } },
-      { $group: { _id: "$proId", total: { $sum: "$amountPaise" } } },
+    /**
+     * Earned on the **work**, from the frozen settlements — not the wallet.
+     *
+     * This read the ledger, which since settlement became a manual release
+     * means "what an admin has got round to paying". On a performance report
+     * that is the wrong question: a pro who finished ten jobs this week has
+     * earned that money whether or not anyone has pressed Transfer, and
+     * reading the ledger would rank them below an identical pro whose
+     * settlements happened to be released sooner.
+     */
+    Booking.aggregate<{ _id: string; total: number }>([
+      {
+        $match: {
+          proId: { $in: ids },
+          status: "completed",
+          settlement: { $ne: null },
+        },
+      },
+      { $group: { _id: "$proId", total: { $sum: "$settlement.netPaise" } } },
     ]),
   ]);
 

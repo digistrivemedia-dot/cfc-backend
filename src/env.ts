@@ -142,6 +142,26 @@ export const env = {
   geoapifyKey: optional("GEOAPIFY_API_KEY", ""),
 
   /**
+   * RazorpayX, for paying professionals out. **All three or none.**
+   *
+   * A payout moves CFC's own money to someone else's bank account, so this is
+   * the one integration where a half-configured state must not be treated as
+   * usable: `services/razorpay.ts` reports itself unconfigured unless every
+   * value is present, and every payout attempt then answers 503 rather than
+   * failing somewhere inside a transfer.
+   *
+   * `payoutAccount` is CFC's own RazorpayX account number — the source of the
+   * money, not a destination. It is the account the customer's booking money
+   * lands in and the account a pro's withdrawal is sent from.
+   *
+   * Note that RazorpayX is **activated separately** from Razorpay Checkout;
+   * Checkout keys alone will not authorise a payout.
+   */
+  razorpayKeyId: optional("RAZORPAY_KEY_ID", ""),
+  razorpayKeySecret: optional("RAZORPAY_KEY_SECRET", ""),
+  razorpayPayoutAccount: optional("RAZORPAYX_ACCOUNT_NUMBER", ""),
+
+  /**
    * Browser origins allowed to call the API. The four Next apps in dev.
    *
    * An allowlist rather than `*` from the first commit: these endpoints carry

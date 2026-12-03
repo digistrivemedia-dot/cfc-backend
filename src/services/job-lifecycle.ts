@@ -1,11 +1,15 @@
-import { CFC_COMMISSION_BPS, COMMISSION_FREE_JOBS } from "@cfc/types";
+import { PRO_GST_BPS, SETTLEMENT_DAYS } from "@cfc/types";
 import { Booking, canTransition, type BookingDoc } from "../models/booking";
 import { notify } from "../models/notification";
 import { Pro, type ProDoc } from "../models/pro";
 import { Quotation } from "../models/quotation";
 import { getSettings } from "../models/settings";
 import { newId } from "../models/id";
-import { creditJob } from "./earnings";
+
+/** Paise as whole rupees, for a notification body. */
+function rupees(paise: number): string {
+  return `₹${Math.round(paise / 100).toLocaleString("en-IN")}`;
+}
 
 /**
  * Pro 13–19 — travelling, working, and closing the job.
@@ -45,25 +49,29 @@ export function metresBetween(
 }
 
 /**
- * Commission on one job. **Ported, not re-derived** (BACKEND-PLAN.md §9).
+ * What comes off a pro's gross on one job.
  *
- * 15%, with the **first 20 jobs free**. `jobsCompletedBefore` makes the
- * boundary unambiguous: job 20 arrives with 19 behind it and is free, job 21
- * arrives with 20 and is charged.
+ * Two deductions, each computed independently **on the same gross** — never
+ * one on top of the other's remainder:
  *
- * Rounded **down**, and the net derived by **subtraction** — so gross, fee and
- * net always reconcile. A settlement that does not add up is worse than a rupee.
+ * - **GST**, fixed at `PRO_GST_BPS` (18%).
+ * - **The platform fee**, at `platformFeeBps` — whatever the admin has set in
+ *   `Settings` at the moment the job settles. There is no free-jobs offer:
+ *   every job is charged from the pro's first one.
+ *
+ * Rounded to the nearest paisa on each deduction, and the net derived by
+ * **subtraction** — so gross, deductions and net always reconcile. A
+ * settlement that does not add up is worse than a rupee.
  */
-export function settle(grossPaise: number, jobsCompletedBefore: number) {
-  const commissionFree = jobsCompletedBefore < COMMISSION_FREE_JOBS;
-  const cfcFeePaise = commissionFree
-    ? 0
-    : Math.floor((grossPaise * CFC_COMMISSION_BPS) / 10_000);
+export function settle(grossPaise: number, platformFeeBps: number) {
+  const gstPaise = Math.round((grossPaise * PRO_GST_BPS) / 10_000);
+  const cfcFeePaise = Math.round((grossPaise * platformFeeBps) / 10_000);
   return {
     grossPaise,
+    gstPaise,
     cfcFeePaise,
-    netPaise: grossPaise - cfcFeePaise,
-    commissionFree,
+    cfcFeeBps: platformFeeBps,
+    netPaise: grossPaise - gstPaise - cfcFeePaise,
   };
 }
 
@@ -308,7 +316,7 @@ export async function completeJob(input: {
 
   // Settled against the pro's count *before* this job, which is what makes the
   // first-20-free boundary unambiguous.
-  const earning = settle(grossFor(booking), pro.jobsCompleted);
+  const earning = settle(grossFor(booking), settings.platformFeeBps);
   const at = new Date();
 
   const updated = await Booking.findOneAndUpdate(
@@ -320,7 +328,11 @@ export async function completeJob(input: {
         completionDistanceM: distanceM,
         // Cash is collected on site, so completing the job is when it is paid.
         paid: booking.paymentMethod === "cash" ? true : booking.paid,
-        settlement: { ...earning, at },
+        // `creditedPaise: 0` is the substance of this line, not a default:
+        // freezing what the job is worth does **not** pay it. An admin
+        // releases it later (`settlePro`), and until then this figure is what
+        // CFC owes on this job.
+        settlement: { ...earning, creditedPaise: 0, at },
         // The code has done its job. Clearing it means a screenshot taken
         // during the visit is worth nothing afterwards.
         completionOtp: null,
@@ -345,8 +357,11 @@ export async function completeJob(input: {
       role: "pro",
       to: pro._id,
       kind: "payout",
-      title: "Job settled",
-      body: `${updated.reference} — your earning has been credited.`,
+      title: "Job completed",
+      // **Not "credited".** Nothing has reached their wallet: CFC releases
+      // settlements, and claiming the money had moved would be a promise
+      // broken by their own balance screen seconds later.
+      body: `${updated.reference} — ${rupees(earning.netPaise)} is due to you. CFC settles earnings within ${SETTLEMENT_DAYS} days.`,
       href: "/earnings",
     });
   }
@@ -359,30 +374,22 @@ export async function completeJob(input: {
   }
 
   // **Online again on completion**, per the agreement, and the job counter
-  // moves — which is what shifts the next job past the commission-free 20.
+  // moves.
   await Pro.updateOne(
     { _id: input.proId },
     { $inc: { jobsCompleted: 1 }, $set: { online: true } },
   );
 
   /**
-   * The money reaches the pro's wallet.
+   * **Nothing is credited here, deliberately.**
    *
-   * Until this existed, completion froze a settlement onto the booking and
-   * nothing ever read it — the figure was computed, stored, and orphaned. The
-   * credit carries its own 48-hour availability, and is idempotent on the job,
-   * so a retried completion cannot pay twice.
+   * This used to call `creditJob`, which wrote the money straight into the
+   * pro's wallet on a 48-hour timer with no human in the loop. Settlement is
+   * now CFC's decision: the frozen `settlement` above records what the job is
+   * worth, `unsettledJobs` reads it as owed, and an admin releasing it
+   * (`settlePro`) is the only thing that moves money. Re-adding a credit here
+   * would pay every job twice.
    */
-  await creditJob({
-    proId: input.proId,
-    bookingId: updated._id,
-    bookingReference: updated.reference,
-    grossPaise: earning.grossPaise,
-    cfcFeePaise: earning.cfcFeePaise,
-    netPaise: earning.netPaise,
-    completedAt: at,
-  });
-
   return { ok: true, booking: updated, earning };
 }
 

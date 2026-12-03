@@ -181,12 +181,30 @@ export interface BookingDoc {
   completionDistanceM?: number | null;
   completedAt?: Date;
 
-  /** What the pro earned, frozen at completion like the customer's breakdown. */
+  /**
+   * What the pro earned, frozen at completion like the customer's breakdown.
+   *
+   * **Freezing it does not pay it.** `creditedPaise` is how much of `netPaise`
+   * an admin has actually released into the pro's wallet, and it starts at
+   * zero: completing a job no longer credits anything by itself. The
+   * difference — `netPaise - creditedPaise` — is what CFC still owes on this
+   * job, and it is the only source for the admin settlement queue, so there
+   * is no second place for "owed" to be computed differently.
+   *
+   * It is a running total rather than a flag because an admin may release a
+   * smaller figure than is owed; the remainder stays on the job and appears in
+   * the next batch.
+   */
   settlement?: {
     grossPaise: number;
+    /** GST taken from the pro's settlement, fixed at `PRO_GST_BPS`. */
+    gstPaise: number;
     cfcFeePaise: number;
+    /** The platform-fee rate actually applied, frozen — see `settle()`. */
+    cfcFeeBps: number;
     netPaise: number;
-    commissionFree: boolean;
+    /** Released into the wallet so far. Never exceeds `netPaise`. */
+    creditedPaise: number;
     at: Date;
   };
 
@@ -302,9 +320,11 @@ const bookingSchema = new Schema<BookingDoc>(
       type: new Schema(
         {
           grossPaise: { type: Number, required: true },
+          gstPaise: { type: Number, required: true },
           cfcFeePaise: { type: Number, required: true },
+          cfcFeeBps: { type: Number, required: true },
           netPaise: { type: Number, required: true },
-          commissionFree: { type: Boolean, required: true },
+          creditedPaise: { type: Number, default: 0 },
           at: { type: Date, required: true },
         },
         { _id: false },

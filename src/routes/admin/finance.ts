@@ -181,6 +181,13 @@ adminFinanceRouter.get("/settlements", async (req, res) => {
     cgstBps: CGST_BPS,
     sgstBps: SGST_BPS,
     gstPaise: d.breakdown.cgstPaise + d.breakdown.sgstPaise,
+    // The deduction taken from the PRO's own settlement — a different rate
+    // and a different pocket from the three fields above, which are the
+    // customer's invoice. This is what a "too much was deducted" dispute is
+    // actually checked against.
+    proGstPaise: d.settlement?.gstPaise ?? 0,
+    proPlatformFeeBps: d.settlement?.cfcFeeBps ?? 0,
+    proPlatformFeePaise: d.settlement?.cfcFeePaise ?? 0,
     netToProPaise: d.settlement?.netPaise ?? 0,
     settledAt: d.updatedAt.toISOString(),
   }));

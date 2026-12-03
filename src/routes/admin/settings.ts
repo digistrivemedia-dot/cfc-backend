@@ -73,6 +73,23 @@ adminSettingsRouter.patch(
     }
 
     /**
+     * The platform fee taken off every pro's settlement. Basis points, so
+     * 0–10000 is the whole of 0–100% — anything outside that is not a fee,
+     * it is a typo that would either short the pro's wallet or give money
+     * back that was never theirs to take.
+     */
+    if (body["platformFeeBps"] !== undefined) {
+      const v = body["platformFeeBps"];
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 10_000) {
+        throw badRequest(
+          "The platform fee must be a whole percentage from 0 to 100.",
+          "BAD_VALUE",
+        );
+      }
+      update["platformFeeBps"] = v;
+    }
+
+    /**
      * The serviced pincodes. Six digits, de-duplicated, order preserved.
      *
      * Validated rather than trusted: a typo here silently makes a whole area

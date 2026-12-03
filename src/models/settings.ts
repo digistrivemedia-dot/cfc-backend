@@ -133,6 +133,15 @@ export interface SettingsDoc {
   cancellationPolicy: string;
   cancellationFeePaise: number;
 
+  /**
+   * CFC's platform fee, taken off a pro's settlement — basis points, 1000 for
+   * 10%. Admin-editable, applies to every pro from their first job (there is
+   * no free-jobs offer). The other deduction, GST, is fixed at `PRO_GST_BPS`
+   * in `@cfc/types` and is **not** configurable here — only the platform fee
+   * is the client's lever.
+   */
+  platformFeeBps: number;
+
   updatedAt: Date;
 }
 
@@ -156,6 +165,7 @@ const settingsSchema = new Schema<SettingsDoc>(
     warrantyDefaultDays: { type: Number, default: 30 },
     cancellationPolicy: { type: String, default: "" },
     cancellationFeePaise: { type: Number, default: 0 },
+    platformFeeBps: { type: Number, default: 1000 },
   },
   { timestamps: { createdAt: false, updatedAt: true }, versionKey: false },
 );
@@ -207,6 +217,7 @@ export async function getSettings(): Promise<SettingsDoc> {
     slotEndHour: doc?.slotEndHour ?? 20,
     gpsLimitMetres: doc?.gpsLimitMetres ?? 100,
     payoutMinimumPaise: doc?.payoutMinimumPaise ?? 0,
+    platformFeeBps: doc?.platformFeeBps ?? 1000,
     updatedAt: doc?.updatedAt ?? new Date(),
   };
 }

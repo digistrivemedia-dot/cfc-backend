@@ -8,13 +8,17 @@ import { Schema, model } from "mongoose";
  * for one balance is how a wallet screen comes to disagree with its own
  * statement.
  *
- * **`availableAt` is what makes the 48-hour rule data rather than arithmetic
- * scattered through queries.** The agreement promises auto-transfer within 48
- * hours of completion, so a credit is not withdrawable the moment it is
- * earned. Storing when it becomes available means every caller gets the same
- * answer without reimplementing the window — and `PRO-OPEN-ITEMS` 4.4 is the
- * record of what happens when two places compute the same cutoff differently:
- * one screen showed a **₹1,205 disagreement about the pro's own income.**
+ * ## This collection is money the pro already has
+ *
+ * A completed job does **not** write a row here. It used to: completion
+ * credited the wallet with a 48-hour hold and nobody in the loop. Settlement
+ * is now released by an admin (`settlePro`), and only that writes the credit —
+ * so a row existing here means CFC has decided to pay it, and the balance
+ * below is genuinely the pro's.
+ *
+ * What a job is *owed* before release lives on `Booking.settlement`
+ * (`netPaise` less `creditedPaise`) and nowhere else. The two must not be
+ * added together anywhere: one is money held, the other is money promised.
  */
 
 export interface ProLedgerDoc {
@@ -22,12 +26,13 @@ export interface ProLedgerDoc {
   proId: string;
 
   /**
-   * `credit` is a completed job. `penalty` and `adjustment` are the admin's.
+   * `credit` is a settlement an admin released — one row per transfer, which
+   * may cover several jobs. `penalty` and `adjustment` are the admin's too.
    * `payout` is money leaving the wallet.
    */
   kind: "credit" | "penalty" | "adjustment" | "payout";
 
-  /** A booking reference for a credit, otherwise a short description. */
+  /** What the row is, in the pro's own statement. */
   label: string;
 
   /**
@@ -37,19 +42,31 @@ export interface ProLedgerDoc {
    */
   amountPaise: number;
 
-  /** Gross job value before the CFC fee. Credits only. */
+  /**
+   * The job figures behind a credit, when it covers exactly one job.
+   *
+   * Left unset on a transfer spanning several, because a single gross or fee
+   * for a batch would be a figure that belongs to no job — the per-job
+   * breakdown is on the bookings, and the admin settlement view reads it from
+   * there.
+   */
   grossPaise?: number;
-  /** CFC commission taken from the gross. Credits only. */
+  /** GST taken from the gross, fixed at `PRO_GST_BPS`. */
+  gstPaise?: number;
+  /** CFC's platform fee, at the rate configured when the job settled. */
   feePaise?: number;
   bookingId?: string;
   bookingReference?: string;
 
   /**
-   * When this becomes withdrawable.
+   * When this becomes withdrawable. **Now, for everything written today.**
    *
-   * Completion + 48 hours for a credit; immediate for everything else. A
-   * penalty applies at once — deferring it would let a pro withdraw money they
-   * already owe back.
+   * It encoded the old 48-hour hold on a credit. Nothing is held any more:
+   * money only reaches this collection once an admin has released it, and
+   * releasing it while keeping it unwithdrawable would be two waits for one
+   * decision. Kept because rows written under the old rule still carry a real
+   * date, and `proBalance` must keep honouring those rather than silently
+   * making them withdrawable early.
    */
   availableAt: Date;
 
@@ -68,6 +85,7 @@ const proLedgerSchema = new Schema<ProLedgerDoc>(
     label: { type: String, required: true },
     amountPaise: { type: Number, required: true },
     grossPaise: { type: Number },
+    gstPaise: { type: Number },
     feePaise: { type: Number },
     bookingId: { type: String },
     bookingReference: { type: String },
@@ -79,38 +97,49 @@ const proLedgerSchema = new Schema<ProLedgerDoc>(
 
 proLedgerSchema.index({ proId: 1, at: -1 });
 
-/** One credit per job. A retried completion must not pay twice. */
-proLedgerSchema.index(
-  { proId: 1, bookingId: 1, kind: 1 },
-  { unique: true, partialFilterExpression: { kind: "credit" } },
-);
+/**
+ * There is deliberately **no** unique index on (proId, bookingId, kind).
+ *
+ * One stood here, enforcing a single credit per job, back when completing a
+ * job credited the wallet directly. Settlement is now released by an admin as
+ * **one row per transfer spanning several jobs** and carrying no `bookingId`,
+ * so that index rejected every transfer after a pro's first — Mongo reads two
+ * missing `bookingId`s as the same null. `db.ts` drops it from databases that
+ * still carry it.
+ *
+ * The protection it gave has not been dropped with it, only moved somewhere
+ * stricter: a transfer advances each job's `Booking.settlement.creditedPaise`
+ * with a guarded atomic update, so the same money cannot be released twice.
+ */
 
 export const ProLedger = model<ProLedgerDoc>("ProLedger", proLedgerSchema);
 
-/** The agreement's auto-transfer window. */
-export const PAYOUT_WINDOW_HOURS = 48;
-
 /**
- * What the pro can withdraw now, and what is still inside the window.
+ * What is in the wallet, and what of it can be withdrawn now.
  *
- * The two are reported separately and **never summed into one figure**.
- * Conflating them shows a pro money they cannot take, which produces a support
- * call the moment they try.
+ * `heldPaise` covers rows still dated forward — only ones written under the
+ * old 48-hour rule, since a released settlement is withdrawable at once. It
+ * is reported apart from `availablePaise` and **never summed with it**:
+ * showing a pro money they cannot take produces a support call the moment
+ * they try.
+ *
+ * Neither figure is what CFC still *owes*. That is the settlement queue
+ * (`settlementQueue` in `services/earnings.ts`), which reads the bookings.
  */
 export async function proBalance(proId: string): Promise<{
   availablePaise: number;
-  pendingPaise: number;
+  heldPaise: number;
 }> {
   const now = new Date();
 
-  const [available, pending] = await Promise.all([
+  const [available, held] = await Promise.all([
     ProLedger.aggregate<{ total: number }>([
       { $match: { proId, availableAt: { $lte: now } } },
       { $group: { _id: null, total: { $sum: "$amountPaise" } } },
     ]),
     ProLedger.aggregate<{ total: number }>([
-      // Credits only: a pending penalty is not a thing, and a pending payout
-      // would double-count money already on its way out.
+      // Credits only: a held penalty is not a thing, and a held payout would
+      // double-count money already on its way out.
       { $match: { proId, kind: "credit", availableAt: { $gt: now } } },
       { $group: { _id: null, total: { $sum: "$amountPaise" } } },
     ]),
@@ -118,6 +147,6 @@ export async function proBalance(proId: string): Promise<{
 
   return {
     availablePaise: available[0]?.total ?? 0,
-    pendingPaise: pending[0]?.total ?? 0,
+    heldPaise: held[0]?.total ?? 0,
   };
 }

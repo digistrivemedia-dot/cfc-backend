@@ -49,6 +49,7 @@ import {
   MaterialRequest,
   type MaterialRequestDoc,
 } from "../../models/material-request";
+import { getSettings } from "../../models/settings";
 import { param } from "../../params";
 
 /**
@@ -88,9 +89,18 @@ async function loadPro(id: string): Promise<ProDoc> {
  * failure the "one place owns the pro's money" rule exists to prevent, arrived
  * at within a single phase.
  */
-function earningsFor(booking: BookingDoc, pro: ProDoc) {
-  const { grossPaise, netPaise } = settle(grossFor(booking), pro.jobsCompleted);
-  return { grossEarningPaise: grossPaise, netEarningPaise: netPaise };
+function earningsFor(booking: BookingDoc, platformFeeBps: number) {
+  const { grossPaise, gstPaise, cfcFeePaise, cfcFeeBps, netPaise } = settle(
+    grossFor(booking),
+    platformFeeBps,
+  );
+  return {
+    grossEarningPaise: grossPaise,
+    gstPaise,
+    cfcFeePaise,
+    cfcFeeBps,
+    netEarningPaise: netPaise,
+  };
 }
 
 /** First name plus an initial. A pro does not need a full name to travel. */
@@ -280,7 +290,7 @@ function isToday(d: Date): boolean {
  */
 function projectJob(
   booking: BookingDoc,
-  pro: ProDoc,
+  platformFeeBps: number,
   options: {
     released: boolean;
     offered: boolean;
@@ -298,7 +308,8 @@ function projectJob(
     quotation?: ProJobQuotation | null;
   },
 ): ProJob & { offerId?: string; expiresInSeconds?: number } {
-  const { grossEarningPaise, netEarningPaise } = earningsFor(booking, pro);
+  const { grossEarningPaise, gstPaise, cfcFeePaise, cfcFeeBps, netEarningPaise } =
+    earningsFor(booking, platformFeeBps);
   const { released } = options;
   const quotation = options.quotation ?? null;
 
@@ -332,6 +343,9 @@ function projectJob(
 
     netEarningPaise,
     grossEarningPaise,
+    gstPaise,
+    cfcFeePaise,
+    cfcFeeBps,
 
     // Shown to the pro only once they are on site — it is the customer's code
     // to give, not the pro's to hold in advance.
@@ -455,8 +469,9 @@ proJobsRouter.get("/offers/next", async (req, res) => {
     return;
   }
 
+  const settings = await getSettings();
   res.json(
-    projectJob(booking, pro, {
+    projectJob(booking, settings.platformFeeBps, {
       // The offer withholds everything identifying. This is that rule.
       released: false,
       offered: true,
@@ -482,12 +497,11 @@ proJobsRouter.post("/offers/:id/accept", async (req, res) => {
     return;
   }
 
-  // Re-read: the pro went offline as part of accepting.
-  const updated = await loadPro(pro._id);
+  const settings = await getSettings();
 
   res.json({
     kind: "accepted",
-    job: projectJob(result.booking, updated, {
+    job: projectJob(result.booking, settings.platformFeeBps, {
       // Released now, to the one pro attending.
       released: true,
       offered: false,
@@ -531,10 +545,11 @@ proJobsRouter.get("/jobs", async (req, res) => {
     rows.map((b) => b._id),
     pro._id,
   );
+  const settings = await getSettings();
 
   const jobs = await Promise.all(
     rows.map(async (b) =>
-      projectJob(b, pro, {
+      projectJob(b, settings.platformFeeBps, {
         // Assigned to this pro, so there is nothing to withhold.
         released: true,
         offered: false,
@@ -562,10 +577,11 @@ proJobsRouter.get("/jobs", async (req, res) => {
 proJobsRouter.get("/jobs/unclaimed", async (req, res) => {
   const pro = await loadPro(actorOf(req).id);
   const rows = await unclaimedFor(pro._id);
+  const settings = await getSettings();
 
   const jobs = await Promise.all(
     rows.map(async (b) =>
-      projectJob(b, pro, {
+      projectJob(b, settings.platformFeeBps, {
         // Not theirs yet. The address and phone are released on claiming.
         released: false,
         offered: true,
@@ -594,9 +610,10 @@ proJobsRouter.post("/jobs/:id/claim", async (req, res) => {
     return;
   }
 
+  const settings = await getSettings();
   res.json({
     kind: "claimed",
-    job: projectJob(result.booking, pro, {
+    job: projectJob(result.booking, settings.platformFeeBps, {
       // Theirs now, so the customer's details are released.
       released: true,
       offered: false,
@@ -639,8 +656,13 @@ proJobsRouter.get("/stats", async (req, res) => {
     Booking.find({ proId: pro._id }).lean<BookingDoc[]>(),
   ]);
 
+  // Both callers below filter to `status: "completed"`, which always carries
+  // a frozen `settlement` — read that rather than recomputing with
+  // `earningsFor`. Recomputing would apply *today's* platform-fee rate to a
+  // job settled under a different one, which is exactly what freezing the
+  // settlement onto the booking exists to prevent.
   const net = (list: BookingDoc[]) =>
-    list.reduce((sum, b) => sum + earningsFor(b, pro).netEarningPaise, 0);
+    list.reduce((sum, b) => sum + (b.settlement?.netPaise ?? 0), 0);
 
   res.json({
     // Net, not gross: the number on the dashboard has to be the number that
@@ -671,9 +693,10 @@ proJobsRouter.get("/jobs/:id", async (req, res) => {
   if (!booking) throw notFound("That job could not be found.");
 
   const quotations = await quotationsFor([booking._id], pro._id);
+  const settings = await getSettings();
 
   res.json(
-    projectJob(booking, pro, {
+    projectJob(booking, settings.platformFeeBps, {
       released: true,
       offered: false,
       distanceKm: null,
@@ -704,8 +727,9 @@ proJobsRouter.post("/jobs/:id/start", async (req, res) => {
       : conflict(result.reason, "BAD_TRANSITION");
   }
 
+  const settings = await getSettings();
   res.json(
-    projectJob(result.booking, pro, {
+    projectJob(result.booking, settings.platformFeeBps, {
       released: true,
       offered: false,
       distanceKm: null,

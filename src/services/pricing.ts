@@ -1,34 +1,45 @@
 import type { PriceBreakdown } from "@cfc/types";
-import { CGST_BPS, SGST_BPS } from "@cfc/types";
 import type { ServiceDoc } from "../models/catalog";
 
 /**
- * What a customer pays, itemised. **Ported from `booking-draft.ts`, not
- * re-derived.**
+ * What a customer pays, itemised.
  *
- * BACKEND-PLAN.md §9 is firm about this, and the reason is specific: the money
- * rules were worked out once, documented with their reasoning, and verified.
- * Re-deriving them from the agreement is how GST ends up charged on the
- * professional's labour.
+ * ## The platform fee and its GST are no longer added to the customer's bill
  *
- * The rules, each of which the mock already implements and this preserves:
+ * They used to be: `service.platformFeePaise` plus CGST 9% + SGST 9% on it
+ * were added on top of the service price, so a ₹599 service became ₹656.82.
+ * The client's instruction is that the quoted price is what the customer
+ * pays, full stop — CFC's commission comes out the other end instead, when
+ * the pro is settled.
  *
- * - **GST is on the platform fee only.** CGST 9% + SGST 9% *of the platform
- *   fee*, never of the subtotal. Computing it the other way overcharges every
- *   customer and surfaces in an audit rather than in testing.
- * - **The discount comes off the work, before fees.** A coupon discounts the
- *   service and its add-ons, not CFC's fee — so the platform fee and its GST
- *   are unchanged by it.
+ * **It already does.** `grossFor()` in `job-lifecycle.ts` computes the pro's
+ * gross from `servicePaise` alone — it never included the platform fee or its
+ * GST, even before this change — and `settle()` deducts GST (`PRO_GST_BPS`,
+ * fixed at 18%) and the admin's platform fee (`Settings.platformFeeBps`) from
+ * *that* gross before anything is credited to the pro's wallet. So on a ₹599
+ * booking: the customer pays ₹599, and the pro's settlement is ₹599 less 18%
+ * GST less the platform fee — the deduction happens once, on the pro's side,
+ * not twice.
+ *
+ * `platformFeePaise`, `cgstPaise` and `sgstPaise` stay on `PriceBreakdown`
+ * only so every existing reader — the invoice screen, the admin GST report,
+ * the revenue reports — keeps its shape. They are always zero for a booking
+ * priced from here now. A booking priced before this change keeps whatever
+ * was actually charged on it, frozen on the booking the same way a settled
+ * job keeps the commission rate it was settled at — this only changes what
+ * new bookings compute.
+ *
+ * The rules that still apply:
+ *
+ * - **The discount comes off the work.** A coupon discounts the service and
+ *   its add-ons.
  * - **A discount never exceeds the work it applies to**, or the total goes
  *   negative and the customer is owed money for booking.
  * - **Quantity multiplies only the work.** The visit charge covers getting a
- *   pro to the door and the platform fee covers taking the booking; neither
- *   happens twice because someone asked for two bathrooms cleaned in one visit.
+ *   pro to the door; it does not happen twice because someone asked for two
+ *   bathrooms cleaned in one visit.
  * - **Add-ons are charged once per booking, not per unit.** Someone booking
  *   three ACs and one deep-clean wants one deep clean.
- *
- * `CGST_BPS` and `SGST_BPS` come from `@cfc/types`, so the server and the
- * client cannot disagree about the rate.
  */
 
 export interface PriceInput {
@@ -51,7 +62,6 @@ export function priceBooking(input: PriceInput): PriceBreakdown {
 
   const base = input.overrideBasePricePaise ?? service.basePricePaise;
   const visitChargePaise = service.visitChargePaise;
-  const platformFeePaise = service.platformFeePaise;
 
   // No variant chosen falls back to the one marked default, which is how the
   // customer's screen pre-selects it — so an unspecified variant prices the
@@ -75,25 +85,18 @@ export function priceBooking(input: PriceInput): PriceBreakdown {
     servicePaise + extrasPaise,
   );
 
-  const cgstPaise = Math.round((platformFeePaise * CGST_BPS) / 10_000);
-  const sgstPaise = Math.round((platformFeePaise * SGST_BPS) / 10_000);
-
   return {
     servicePaise,
     addOnsPaise: extrasPaise,
     visitChargePaise,
-    platformFeePaise,
+    // No longer charged to the customer — see the file header. Kept at zero
+    // rather than dropped from the shape, so the invoice screen and the admin
+    // reports that still read these fields do not need their own change.
+    platformFeePaise: 0,
     discountPaise: capped,
-    cgstPaise,
-    sgstPaise,
-    totalPaise:
-      servicePaise +
-      extrasPaise -
-      capped +
-      visitChargePaise +
-      platformFeePaise +
-      cgstPaise +
-      sgstPaise,
+    cgstPaise: 0,
+    sgstPaise: 0,
+    totalPaise: servicePaise + extrasPaise - capped + visitChargePaise,
   };
 }
 

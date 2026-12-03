@@ -28,6 +28,48 @@ export async function connect(dbName?: string): Promise<void> {
     console.warn("[db] disconnected"),
   );
   mongoose.connection.on("reconnected", () => console.info("[db] reconnected"));
+
+  await dropRetiredIndexes();
+}
+
+/**
+ * Indexes a schema no longer declares, dropped from a database that still has
+ * them.
+ *
+ * Mongoose creates indexes but **never removes** ones it stopped declaring, so
+ * a retired index keeps enforcing itself against new writes. That is not a
+ * tidiness problem: the one below was `unique` on
+ * `(proId, bookingId, kind: "credit")`, which enforced one wallet credit per
+ * job back when completing a job credited the wallet directly. Settlement is
+ * now released by an admin, one ledger row per transfer covering several jobs
+ * and carrying no `bookingId` — so under that index the *second* transfer to
+ * any pro failed with a duplicate key, because Mongo reads two missing
+ * `bookingId`s as the same null.
+ *
+ * Idempotency did not go away with it; it moved somewhere stricter. A transfer
+ * now advances each job's `settlement.creditedPaise` with a guarded atomic
+ * update, so the same money cannot be released twice even under a double-tap.
+ */
+async function dropRetiredIndexes(): Promise<void> {
+  const retired: { collection: string; index: string }[] = [
+    { collection: "proledgers", index: "proId_1_bookingId_1_kind_1" },
+  ];
+
+  for (const { collection, index } of retired) {
+    try {
+      const exists = await mongoose.connection
+        .collection(collection)
+        .indexExists(index);
+      if (!exists) continue;
+      await mongoose.connection.collection(collection).dropIndex(index);
+      console.info(`[db] dropped retired index ${collection}.${index}`);
+    } catch (err) {
+      // Never fatal. A missing collection on a fresh database, or a race with
+      // another booting instance, must not stop the server starting — the
+      // index is gone or was never there, which is the state we wanted.
+      console.warn(`[db] could not drop ${collection}.${index}`, err);
+    }
+  }
 }
 
 export async function disconnect(): Promise<void> {

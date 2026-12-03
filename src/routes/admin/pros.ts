@@ -19,7 +19,8 @@ import { Service } from "../../models/catalog";
 import { audit } from "../../models/audit";
 import { notify } from "../../models/notification";
 import { ProWarning, type ProWarningDoc } from "../../models/pro-warning";
-import { ProLedger } from "../../models/pro-ledger";
+import { ProLedger, proBalance } from "../../models/pro-ledger";
+import { settledJobs } from "../../services/earnings";
 import { newId } from "../../models/id";
 import { param } from "../../params";
 import { PRIVATE_ROOT, resolveWithin } from "../../uploads";
@@ -64,7 +65,22 @@ async function serviceNames(ids: string[]): Promise<Map<string, string>> {
   return new Map(docs.map((d) => [d._id, d.name]));
 }
 
-function toListItem(pro: ProDoc, names: Map<string, string>): ProListItem {
+/**
+ * `pendingPayoutPaise` here is the wallet's **available** balance — what
+ * `settlePro` has already released and the pro could withdraw right now —
+ * not what CFC still owes. That figure is the settlement queue
+ * (`services/earnings.ts`), a different liability at a different stage.
+ *
+ * This used to hardcode 0 ("Payouts arrive in Phase 9"); Phase 9 shipped
+ * (`ProLedger`, `settlePro`, the settlement queue) but this projection was
+ * never wired to it, so every pro's wallet read as empty everywhere this type
+ * is used — the list, and the detail screen Admin 16 opens from it.
+ */
+async function toListItem(
+  pro: ProDoc,
+  names: Map<string, string>,
+): Promise<ProListItem> {
+  const { availablePaise } = await proBalance(pro._id);
   return {
     id: pro._id,
     name: pro.name,
@@ -82,8 +98,7 @@ function toListItem(pro: ProDoc, names: Map<string, string>): ProListItem {
     approvalStatus: pro.approvalStatus,
     blocked: pro.blocked,
     joinedAt: pro.createdAt.toISOString(),
-    // Payouts arrive in Phase 9; reported as a real zero until then.
-    pendingPayoutPaise: 0,
+    pendingPayoutPaise: availablePaise,
   };
 }
 
@@ -132,7 +147,7 @@ adminProsRouter.get("/", async (req, res) => {
   const names = await serviceNames(docs.flatMap((d) => d.serviceIds));
 
   const result: Page<ProListItem> = {
-    items: docs.map((d) => toListItem(d, names)),
+    items: await Promise.all(docs.map((d) => toListItem(d, names))),
     total,
     page,
     pageSize,
@@ -283,13 +298,14 @@ adminProsRouter.get("/:id", async (req, res) => {
   const pro = await Pro.findById(param(req, "id")).lean<ProDoc>();
   if (!pro) throw notFound("Pro not found.");
 
-  const [names, warningCount] = await Promise.all([
+  const [names, warningCount, lifetime] = await Promise.all([
     serviceNames(pro.serviceIds),
     ProWarning.countDocuments({ proId: pro._id }),
+    settledJobs(pro._id),
   ]);
 
   const detail: ProDetail = {
-    ...toListItem(pro, names),
+    ...(await toListItem(pro, names)),
     areas: pro.areas,
     bio: pro.bio,
     experienceYears: pro.experienceYears,
@@ -308,8 +324,10 @@ adminProsRouter.get("/:id", async (req, res) => {
           found?.status === "rejected" ? found.rejectionReason : undefined,
       };
     }),
-    totalEarnedPaise: 0,
-    pendingPayoutPaise: 0,
+    totalEarnedPaise: lifetime.reduce(
+      (t, r) => t + (r.settlement?.netPaise ?? 0),
+      0,
+    ),
     warningCount,
   };
 
