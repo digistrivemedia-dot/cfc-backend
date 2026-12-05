@@ -33,6 +33,10 @@ export interface MerchantDoc {
   closeTime: string;
   status: MerchantApprovalStatus;
   acceptingRequests: boolean;
+  /** Shown on the shop's invoices. Optional — null until the shop uploads one. */
+  logoPath: string | null;
+  /** The shop's own payment QR, photographed/uploaded as-is. Optional. */
+  qrCodePath: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -57,6 +61,8 @@ const merchantSchema = new Schema<MerchantDoc>(
       default: "approved",
     },
     acceptingRequests: { type: Boolean, default: true },
+    logoPath: { type: String, default: null },
+    qrCodePath: { type: String, default: null },
   },
   { timestamps: true, versionKey: false },
 );

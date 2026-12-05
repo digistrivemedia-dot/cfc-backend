@@ -19,6 +19,7 @@ import { durationMinutes, priceBooking } from "../../services/pricing";
 import { dispatch } from "../../services/dispatch";
 import { getSettings } from "../../models/settings";
 import { Quotation, type QuotationDoc } from "../../models/quotation";
+import { materialSuppliersFor } from "./quotations";
 
 /** Paise as plain rupees, for a timeline label. */
 function rupeesOf(paise: number): string {
@@ -632,7 +633,37 @@ function projectBooking(b: BookingDoc) {
         : 0,
     /** Filled in by `attachQuotation`. */
     quotation: null as ConsumerBookingQuotation | null,
+    /** Filled in by `attachMaterialSuppliers`. Who to pay directly, and how much. */
+    materialSuppliers: [] as ConsumerMaterialSupplier[],
   };
+}
+
+interface ConsumerMaterialSupplier {
+  merchantId: string;
+  shopName: string;
+  qrCodeUrl: string | null;
+  payablePaise: number;
+}
+
+/**
+ * Fills in which shop(s) this booking's accepted quotation(s) have claimed
+ * materials to, and what is owed to each — the same figure that has already
+ * been carved out of `quotedWorkPaise` (`routes/merchant/requests.ts`'s
+ * `/accept`), so `amountPayablePaise` above and this list are two views of
+ * one consistent state, never two sources that can disagree.
+ */
+async function attachMaterialSuppliers<
+  T extends { id: string; materialSuppliers: ConsumerMaterialSupplier[] },
+>(rows: T[]): Promise<T[]> {
+  if (rows.length === 0) return rows;
+  const out: T[] = [];
+  for (const row of rows) {
+    out.push({
+      ...row,
+      materialSuppliers: await materialSuppliersFor({ bookingId: row.id }),
+    });
+  }
+  return out;
 }
 
 /**
@@ -888,8 +919,8 @@ consumerBookingRouter.get("/active", async (req, res) => {
     res.json(null);
     return;
   }
-  const [withPro] = await attachQuotation(
-    await attachPro([projectBooking(first)], [first]),
+  const [withPro] = await attachMaterialSuppliers(
+    await attachQuotation(await attachPro([projectBooking(first)], [first])),
   );
   res.json(withPro ?? null);
 });
@@ -942,8 +973,8 @@ consumerBookingRouter.get("/:id", async (req, res) => {
   }).lean<BookingDoc>();
 
   if (!found) throw notFound("That booking could not be found.");
-  const [withPro] = await attachQuotation(
-    await attachPro([projectBooking(found)], [found]),
+  const [withPro] = await attachMaterialSuppliers(
+    await attachQuotation(await attachPro([projectBooking(found)], [found])),
   );
   res.json(withPro);
 });

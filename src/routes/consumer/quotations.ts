@@ -12,10 +12,12 @@ import {
   MaterialRequest,
   type MaterialRequestDoc,
 } from "../../models/material-request";
+import { Merchant, type MerchantDoc } from "../../models/merchant";
 import { newId } from "../../models/id";
 import { notify } from "../../models/notification";
 import { param } from "../../params";
 import { PUBLIC_PREFIX } from "../../uploads";
+import { publicPathFor } from "../../middleware/upload";
 
 /**
  * Customer 22–24 — the quotations waiting on this customer.
@@ -152,6 +154,44 @@ async function proposalsFor(quotationId: string) {
     }));
 }
 
+/**
+ * Who to pay directly for this quotation's claimed materials, and how much.
+ *
+ * A claimed line is no longer CFC's to collect — the customer pays the
+ * claiming shop its own price, directly, by scanning the shop's QR. Grouped
+ * by shop because a request's lines routinely end up split across several
+ * (`models/material-request.ts`'s module doc): each shop that claimed
+ * anything gets its own row, for only the lines it claimed.
+ */
+export async function materialSuppliersFor(
+  filter: { bookingId: string } | { quotationId: string },
+) {
+  const requests = await MaterialRequest.find(filter).lean<MaterialRequestDoc[]>();
+  const byMerchant = new Map<string, number>();
+  for (const request of requests) {
+    for (const line of request.lines) {
+      if (line.claimedByMerchantId === null) continue;
+      byMerchant.set(
+        line.claimedByMerchantId,
+        (byMerchant.get(line.claimedByMerchantId) ?? 0) + (line.merchantCostPaise ?? 0),
+      );
+    }
+  }
+  if (byMerchant.size === 0) return [];
+
+  const merchants = await Merchant.find({ _id: { $in: [...byMerchant.keys()] } })
+    .select({ shopName: 1, logoPath: 1, qrCodePath: 1 })
+    .lean<Pick<MerchantDoc, "_id" | "shopName" | "logoPath" | "qrCodePath">[]>();
+
+  return merchants.map((m) => ({
+    merchantId: m._id,
+    shopName: m.shopName,
+    logoUrl: m.logoPath ? publicPathFor(m.logoPath) : null,
+    qrCodeUrl: m.qrCodePath ? publicPathFor(m.qrCodePath) : null,
+    payablePaise: byMerchant.get(m._id) ?? 0,
+  }));
+}
+
 consumerQuotationsRouter.get("/:id", async (req, res) => {
   const q = await Quotation.findOne({
     _id: param(req, "id"),
@@ -161,7 +201,36 @@ consumerQuotationsRouter.get("/:id", async (req, res) => {
   if (!q || !VISIBLE.includes(q.status)) {
     throw notFound("That quotation could not be found.");
   }
-  res.json({ ...project(q), materialPriceProposals: await proposalsFor(q._id) });
+
+  // Nothing to compute before acceptance — a `MaterialRequest` only exists
+  // once the quotation is `customer_accepted`.
+  const materialSuppliers =
+    q.status === "customer_accepted"
+      ? await materialSuppliersFor({ quotationId: q._id })
+      : [];
+
+  // What CFC still expects for THIS quotation: `totalPaise` less the original
+  // estimate (`costPaise`) of every claimed line — the same figure already
+  // removed from `Booking.quotedWorkPaise` when each line was claimed
+  // (`routes/merchant/requests.ts`'s `/accept`). Deliberately not the shop's
+  // own price (`materialSuppliers[].payablePaise`): CFC never held that
+  // figure, only its own estimate, and that estimate is what it gave up.
+  const materialRequest =
+    q.status === "customer_accepted"
+      ? await MaterialRequest.findOne({ quotationId: q._id }).lean<MaterialRequestDoc>()
+      : null;
+  const claimedEstimatePaise = (materialRequest?.lines ?? []).reduce(
+    (s, l) => s + (l.claimedByMerchantId !== null ? l.costPaise : 0),
+    0,
+  );
+  const cfcPayablePaise = q.totalPaise - claimedEstimatePaise;
+
+  res.json({
+    ...project(q),
+    materialPriceProposals: await proposalsFor(q._id),
+    materialSuppliers,
+    cfcPayablePaise,
+  });
 });
 
 /**

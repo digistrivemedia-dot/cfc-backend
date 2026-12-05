@@ -11,6 +11,7 @@ import {
   type MaterialRequestDoc,
   type MaterialRequestLineSub,
 } from "../../models/material-request";
+import { Booking, type BookingDoc } from "../../models/booking";
 import { notify } from "../../models/notification";
 import { Quotation, type QuotationDoc } from "../../models/quotation";
 import { param } from "../../params";
@@ -73,16 +74,25 @@ function visibleTo(
   return hasOpenLine && !declined;
 }
 
+/**
+ * Who the invoice is for. Name and id only — see `@cfc/types`'s module doc on
+ * `merchant.ts` for why the rest of the customer's record stays out of this
+ * app.
+ */
 function project(
   doc: MaterialRequestDoc,
   merchantId: string,
+  customer: { id: string; name: string },
 ): MaterialRequestDetail {
   return {
     id: doc._id,
+    bookingId: doc.bookingId,
     jobRef: doc.jobRef,
     serviceName: doc.serviceName,
     area: doc.area,
     proName: doc.proName,
+    customerId: customer.id,
+    customerName: customer.name,
     lineCount: doc.lines.length,
     status: statusFor(doc.lines, merchantId),
     receivedAt: doc.createdAt.toISOString(),
@@ -119,6 +129,26 @@ function project(
   };
 }
 
+/** One booking's customer, by id — name and id only, never the rest of the record. */
+async function customerFor(bookingId: string): Promise<{ id: string; name: string }> {
+  const booking = await Booking.findById(bookingId)
+    .select({ customerId: 1, customerName: 1 })
+    .lean<Pick<BookingDoc, "customerId" | "customerName">>();
+  return { id: booking?.customerId ?? "", name: booking?.customerName ?? "" };
+}
+
+/** The same, batched for a list of requests rather than one `findById` each. */
+async function customersFor(
+  bookingIds: string[],
+): Promise<Map<string, { id: string; name: string }>> {
+  const bookings = await Booking.find({ _id: { $in: bookingIds } })
+    .select({ customerId: 1, customerName: 1 })
+    .lean<Pick<BookingDoc, "_id" | "customerId" | "customerName">[]>();
+  return new Map(
+    bookings.map((b) => [b._id, { id: b.customerId, name: b.customerName }]),
+  );
+}
+
 /** Every request visible to this shop, newest first. */
 async function visibleRequests(merchant: MerchantDoc): Promise<MaterialRequestDoc[]> {
   const rows = await MaterialRequest.find({
@@ -142,7 +172,11 @@ merchantRequestsRouter.get("/", async (req, res) => {
   const status = typeof req.query["status"] === "string" ? req.query["status"] : "all";
 
   const rows = await visibleRequests(merchant);
-  const projected = rows.map((r) => project(r, merchant._id));
+  const customers = await customersFor(rows.map((r) => r.bookingId));
+  const fallback = { id: "", name: "" };
+  const projected = rows.map((r) =>
+    project(r, merchant._id, customers.get(r.bookingId) ?? fallback),
+  );
   const items =
     status === "all" ? projected : projected.filter((r) => r.status === status);
 
@@ -151,7 +185,12 @@ merchantRequestsRouter.get("/", async (req, res) => {
 
 merchantRequestsRouter.get("/dashboard", async (req, res) => {
   const merchant = await loadMerchant(actorOf(req).id);
-  const rows = (await visibleRequests(merchant)).map((r) => project(r, merchant._id));
+  const visible = await visibleRequests(merchant);
+  const customers = await customersFor(visible.map((r) => r.bookingId));
+  const fallback = { id: "", name: "" };
+  const rows = visible.map((r) =>
+    project(r, merchant._id, customers.get(r.bookingId) ?? fallback),
+  );
 
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
@@ -187,7 +226,7 @@ async function loadVisible(
 merchantRequestsRouter.get("/:id", async (req, res) => {
   const merchant = await loadMerchant(actorOf(req).id);
   const doc = await loadVisible(param(req, "id"), merchant);
-  res.json(project(doc, merchant._id));
+  res.json(project(doc, merchant._id, await customerFor(doc.bookingId)));
 });
 
 /**
@@ -197,11 +236,19 @@ merchantRequestsRouter.get("/:id", async (req, res) => {
  * `claimedByMerchantId: null` — so two shops racing for the same line cannot
  * both win it. `lostLineIds` tells the screen which of the ones it ticked
  * were taken by someone else between loading the page and tapping accept.
+ *
+ * Claiming also carves the line out of what CFC collects: the customer now
+ * pays this shop directly (its own price, via its QR — `materialSuppliersFor`
+ * in `routes/consumer/quotations.ts`), so CFC must stop expecting the
+ * estimate it added to `Booking.quotedWorkPaise` at quotation-accept time.
+ * The amount removed is that original estimate (`costPaise`), not the shop's
+ * own price (`merchantCostPaise`) — CFC never held the shop's price, only its
+ * own estimate, and that estimate is exactly what it's giving up.
  */
 merchantRequestsRouter.post("/:id/accept", async (req, res) => {
   const merchant = await loadMerchant(actorOf(req).id);
   const id = param(req, "id");
-  await loadVisible(id, merchant);
+  const doc = await loadVisible(id, merchant);
 
   const body = req.body as { lineIds?: unknown; prices?: unknown };
   const lineIds = Array.isArray(body.lineIds)
@@ -242,8 +289,18 @@ merchantRequestsRouter.post("/:id/accept", async (req, res) => {
       { arrayFilters: [{ "line.id": lineId, "line.claimedByMerchantId": null }] },
     );
 
-    if (updated) claimedLineIds.push(lineId);
-    else lostLineIds.push(lineId);
+    if (updated) {
+      claimedLineIds.push(lineId);
+      const original = doc.lines.find((l) => l.id === lineId)?.costPaise ?? 0;
+      if (original > 0) {
+        await Booking.updateOne(
+          { _id: doc.bookingId },
+          { $inc: { quotedWorkPaise: -original } },
+        );
+      }
+    } else {
+      lostLineIds.push(lineId);
+    }
   }
 
   if (claimedLineIds.length === 0) {
@@ -254,7 +311,11 @@ merchantRequestsRouter.post("/:id/accept", async (req, res) => {
   }
 
   const fresh = await loadVisible(id, merchant);
-  res.json({ ...project(fresh, merchant._id), claimedLineIds, lostLineIds });
+  res.json({
+    ...project(fresh, merchant._id, await customerFor(fresh.bookingId)),
+    claimedLineIds,
+    lostLineIds,
+  });
 });
 
 /**
@@ -340,7 +401,7 @@ merchantRequestsRouter.post("/:id/propose-price", async (req, res) => {
     });
   }
 
-  res.json(project(updated, merchant._id));
+  res.json(project(updated, merchant._id, await customerFor(updated.bookingId)));
 });
 
 /** Decline — only meaningful before claiming anything. Hides it from this shop's queue. */
@@ -405,7 +466,7 @@ merchantRequestsRouter.post("/:id/ready", async (req, res) => {
   );
 
   const fresh = await loadVisible(id, merchant);
-  res.json(project(fresh, merchant._id));
+  res.json(project(fresh, merchant._id, await customerFor(fresh.bookingId)));
 });
 
 /** Mark every ready line this shop claimed as collected by the pro. */
@@ -436,5 +497,5 @@ merchantRequestsRouter.post("/:id/collect", async (req, res) => {
   );
 
   const fresh = await loadVisible(id, merchant);
-  res.json(project(fresh, merchant._id));
+  res.json(project(fresh, merchant._id, await customerFor(fresh.bookingId)));
 });
