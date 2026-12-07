@@ -15,6 +15,8 @@ import { Faq, type FaqDoc } from "../models/faq";
 import { Pro, ratingOf, type ProDoc } from "../models/pro";
 import { Service } from "../models/catalog";
 import { PUBLIC_PREFIX } from "../uploads";
+import { Banner, liveBannerFilter, type BannerDoc } from "../models/banner";
+import { toBanner } from "./admin/promotions";
 
 /**
  * Endpoints that need no token.
@@ -160,6 +162,22 @@ publicRouter.get("/catalog/services/:id", async (req, res) => {
     throw notFound("That service is not available.");
   }
   res.json(service);
+});
+
+// -- Banners (Customer home screen) ------------------------------------------
+
+/**
+ * Home-screen banners, live right now.
+ *
+ * `liveBannerFilter` is the same filter the admin preview uses, so a scheduled
+ * banner cannot appear here while admin still shows it as "not live yet", or
+ * the reverse.
+ */
+publicRouter.get("/promotions/banners", async (_req, res) => {
+  const docs = await Banner.find(liveBannerFilter())
+    .sort({ sortOrder: 1 })
+    .lean<BannerDoc[]>();
+  res.json(docs.map(toBanner));
 });
 
 // -- Reviews (Customer 2, 12, 13) --------------------------------------------

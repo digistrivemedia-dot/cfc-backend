@@ -206,7 +206,7 @@ adminPromotionsRouter.post("/coupons/:id/toggle", async (req, res) => {
 
 // -- Banners (Admin 37) -------------------------------------------------------
 
-function toBanner(doc: BannerDoc): TypedBanner {
+export function toBanner(doc: BannerDoc): TypedBanner {
   return {
     id: doc._id,
     // A relative path, so moving host does not need a migration (§0.4).
