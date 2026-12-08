@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { Banner as TypedBanner, Coupon as TypedCoupon, SubAdmin } from "@cfc/types";
-import { ADMIN_SECTIONS, type AdminSection } from "@cfc/types";
-import { badRequest, conflict, notFound } from "../../error";
+import { ADMIN_SECTIONS, canCreateRole, type AdminSection } from "@cfc/types";
+import { badRequest, conflict, forbidden, notFound } from "../../error";
 import {
   actorOf,
   requireAuth,
@@ -302,12 +302,16 @@ adminPromotionsRouter.delete("/banners/:id", async (req, res) => {
 
 // -- Sub admins (Admin 49) ----------------------------------------------------
 
+/** Six digits, not starting zero — same rule as `servicePincodes` in Settings. */
+const PINCODE_RE = /^[1-9]\d{5}$/;
+
 function toSubAdmin(doc: AdminUserDoc): SubAdmin {
   return {
     id: doc._id,
     name: doc.name,
+    email: doc.email,
     role: doc.role,
-    ...(doc.area !== undefined ? { area: doc.area } : {}),
+    ...(doc.pincodes !== undefined ? { pincodes: doc.pincodes } : {}),
     sections: doc.sections,
     active: doc.active,
   };
@@ -321,13 +325,18 @@ adminUsersRouter.get("/", async (_req, res) => {
 /**
  * Admin 49 — create a delegated admin.
  *
- * Gated on `settings.manage_admins`, which only a super admin holds. The
- * sections requested are stored as asked, and `canOpen` in `@cfc/types`
+ * Gated on `settings.manage_admins`, which a super admin and a sub admin both
+ * hold now. `canCreateRole` is the finer rule on top: a sub admin may
+ * delegate an area admin and nothing wider, so it may not create another sub
+ * admin through this same endpoint even though it holds the permission to
+ * reach it.
+ *
+ * The sections requested are stored as asked, and `canOpen` in `@cfc/types`
  * **intersects them with the role's own list** on every check — so a row here
- * can narrow a role but never widen it, and granting "settings" to a sub admin
- * silently grants nothing. That is deliberate: the enforcement lives in one
- * shared function rather than in validation that could be bypassed by an
- * endpoint someone adds later.
+ * can narrow a role but never widen it. Both roles now default to every
+ * section: omit `sections` and the new login gets the same full panel its
+ * role allows, matching "exactly like admin" for a sub admin and "every
+ * feature, confined by area" for an area admin.
  */
 adminUsersRouter.post("/", requirePermission("settings.manage_admins"), async (req, res) => {
   const b = (req.body ?? {}) as Record<string, unknown>;
@@ -347,11 +356,26 @@ adminUsersRouter.post("/", requirePermission("settings.manage_admins"), async (r
   if (role !== "sub_admin" && role !== "area_admin") {
     throw badRequest("A delegated admin is a sub admin or an area admin.", "BAD_ROLE");
   }
+  if (!canCreateRole(actorOf(req), role)) {
+    throw forbidden(
+      role === "sub_admin"
+        ? "Only a super admin can create a sub admin."
+        : "You cannot create that login.",
+    );
+  }
 
-  const area = typeof b["area"] === "string" ? b["area"].trim() : "";
-  if (role === "area_admin" && area === "") {
-    // An area admin with no area is scoped to nothing and sees nothing.
-    throw badRequest("An area admin needs an area.", "MISSING_AREA");
+  const pincodes = Array.isArray(b["pincodes"])
+    ? [...new Set((b["pincodes"] as unknown[]).filter((v): v is string => typeof v === "string").map((v) => v.trim()))]
+    : [];
+  if (role === "area_admin") {
+    // An area admin with no pincode is scoped to nothing and sees nothing.
+    if (pincodes.length === 0) {
+      throw badRequest("An area admin needs at least one pincode.", "MISSING_PINCODE");
+    }
+    const bad = pincodes.find((p) => !PINCODE_RE.test(p));
+    if (bad !== undefined) {
+      throw badRequest(`"${bad}" is not an Indian pincode. Six digits, not starting zero.`, "BAD_PINCODE");
+    }
   }
 
   const sections = Array.isArray(b["sections"])
@@ -359,7 +383,7 @@ adminUsersRouter.post("/", requirePermission("settings.manage_admins"), async (r
         typeof x === "string" && (ADMIN_SECTIONS as readonly string[]).includes(x),
       )
     : [];
-  if (sections.length === 0) {
+  if (Array.isArray(b["sections"]) && sections.length === 0) {
     throw badRequest("Choose at least one section.", "NO_SECTIONS");
   }
 
@@ -372,8 +396,10 @@ adminUsersRouter.post("/", requirePermission("settings.manage_admins"), async (r
     passwordHash: await hashPassword(password),
     name,
     role,
-    ...(role === "area_admin" ? { area } : {}),
-    sections,
+    ...(role === "area_admin" ? { pincodes } : {}),
+    // Omitted entirely means "every section this role allows" — see the note
+    // above. An explicit, non-empty list narrows it.
+    sections: sections.length > 0 ? sections : [...ADMIN_SECTIONS],
     active: true,
   });
 
@@ -406,7 +432,33 @@ adminUsersRouter.patch(
       }
       update["sections"] = sections;
     }
-    if (typeof b["area"] === "string") update["area"] = b["area"].trim();
+    if (Array.isArray(b["pincodes"])) {
+      const pincodes = [
+        ...new Set(
+          (b["pincodes"] as unknown[])
+            .filter((v): v is string => typeof v === "string")
+            .map((v) => v.trim()),
+        ),
+      ];
+      const bad = pincodes.find((p) => !PINCODE_RE.test(p));
+      if (bad !== undefined) {
+        throw badRequest(`"${bad}" is not an Indian pincode. Six digits, not starting zero.`, "BAD_PINCODE");
+      }
+      update["pincodes"] = pincodes;
+    }
+
+    // A reset, not a recovery — the old password is a one-way hash and
+    // cannot be read back (see auth/password.ts). This is the only way a
+    // forgotten password is ever fixed: set a new one and hand it over, same
+    // as creating the account in the first place.
+    let passwordReset = false;
+    if (typeof b["password"] === "string" && b["password"] !== "") {
+      if (b["password"].length < 10) {
+        throw badRequest("A password must be at least 10 characters.", "WEAK_PASSWORD");
+      }
+      update["passwordHash"] = await hashPassword(b["password"]);
+      passwordReset = true;
+    }
 
     if (Object.keys(update).length === 0) {
       throw badRequest("Nothing to change.", "NO_CHANGE");
@@ -419,7 +471,13 @@ adminUsersRouter.patch(
     ).lean<AdminUserDoc>();
     if (!doc) throw notFound("Admin not found.");
 
-    await audit(actorOf(req), "admin.updated", { subject: id, detail: update });
+    // The hash is never echoed, logged, or included in the audit detail —
+    // same rule as creation, just a flag rather than the field itself.
+    const { passwordHash: _passwordHash, ...auditUpdate } = update;
+    await audit(actorOf(req), "admin.updated", {
+      subject: id,
+      detail: passwordReset ? { ...auditUpdate, password: "reset" } : auditUpdate,
+    });
     res.json(toSubAdmin(doc));
   },
 );

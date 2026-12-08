@@ -116,8 +116,12 @@ adminProsRouter.get("/", async (req, res) => {
   const status = typeof q["approvalStatus"] === "string" ? q["approvalStatus"] : "all";
   if (status !== "all") filter["approvalStatus"] = status;
 
-  const area = scopeArea(req) ?? (typeof q["area"] === "string" ? q["area"] : undefined);
-  if (area) filter["areas"] = area;
+  const pincodes = scopeArea(req);
+  if (pincodes) {
+    filter["pincodes"] = { $in: pincodes };
+  } else if (typeof q["area"] === "string" && q["area"]) {
+    filter["areas"] = q["area"];
+  }
 
   const online = typeof q["online"] === "string" ? q["online"] : "all";
   if (online === "online") filter["online"] = true;
@@ -171,9 +175,9 @@ adminProsRouter.get("/warnings", async (req, res) => {
   // Area admins see their own area's pros only — the same scoping the list
   // above applies, because a discipline record is no less area-scoped than the
   // pro it belongs to.
-  const area = scopeArea(req);
-  if (area) {
-    const ids = await Pro.find({ areas: area }).distinct("_id");
+  const pincodes = scopeArea(req);
+  if (pincodes) {
+    const ids = await Pro.find({ pincodes: { $in: pincodes } }).distinct("_id");
     filter["proId"] = { $in: ids };
   }
 

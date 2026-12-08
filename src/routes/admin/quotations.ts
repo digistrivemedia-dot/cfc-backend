@@ -6,6 +6,7 @@ import {
   requireAuth,
   requirePermission,
   requireSection,
+  scopeArea,
 } from "../../middleware/auth";
 import { Quotation, type MaterialLineSub, type QuotationDoc } from "../../models/quotation";
 import { audit } from "../../models/audit";
@@ -102,6 +103,10 @@ adminQuotationsRouter.get("/", async (req, res) => {
 
   const filter: Record<string, unknown> = {};
   if (status !== "all") filter["status"] = status;
+
+  const pincodes = scopeArea(req);
+  if (pincodes) filter["pincode"] = { $in: pincodes };
+
   if (search) {
     const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     filter["$or"] = [
@@ -141,6 +146,14 @@ adminQuotationsRouter.get("/", async (req, res) => {
 adminQuotationsRouter.get("/:id", async (req, res) => {
   const q = await Quotation.findById(req.params.id).lean<QuotationDoc>();
   if (!q) throw notFound("That quotation could not be found.");
+
+  // Scoped on the detail route too — a quotation outside an area admin's
+  // pincodes must not be readable by pasting its id.
+  const pincodes = scopeArea(req);
+  if (pincodes && !pincodes.includes(q.pincode)) {
+    throw notFound("That quotation could not be found.");
+  }
+
   res.json(toDetail(q));
 });
 
@@ -203,6 +216,14 @@ adminQuotationsRouter.post(
       (typeof body.labourPaise !== "number" || !Number.isInteger(body.labourPaise))
     ) {
       throw badRequest("Labour must be a whole number of paise.", "BAD_AMOUNT");
+    }
+
+    const pincodes = scopeArea(req);
+    if (pincodes) {
+      const q = await Quotation.findById(param(req, "id")).select({ pincode: 1 }).lean<QuotationDoc>();
+      if (!q || !pincodes.includes(q.pincode)) {
+        throw notFound("That quotation could not be found.");
+      }
     }
 
     const actor = actorOf(req);

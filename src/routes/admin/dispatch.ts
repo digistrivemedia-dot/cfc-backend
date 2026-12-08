@@ -34,17 +34,17 @@ adminDispatchRouter.use(requireAuth, requireSection("bookings"));
  * socket, and this is the endpoint it meant.
  */
 adminDispatchRouter.get("/live", async (req, res) => {
-  const area = scopeArea(req);
+  const pincodes = scopeArea(req);
 
   const [pros, bookings] = await Promise.all([
     Pro.find({
       approvalStatus: "approved",
       blocked: false,
-      ...(area ? { areas: area } : {}),
+      ...(pincodes ? { pincodes: { $in: pincodes } } : {}),
     }).lean<ProDoc[]>(),
     Booking.find({
       status: { $in: ["pending", "assigned", "in_progress"] },
-      ...(area ? { "address.area": area } : {}),
+      ...(pincodes ? { "address.pincode": { $in: pincodes } } : {}),
     }).lean<BookingDoc[]>(),
   ]);
 

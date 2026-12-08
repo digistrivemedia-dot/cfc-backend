@@ -178,6 +178,7 @@ export async function submitQuotation(input: {
     _id: newId("qt"),
     bookingId: booking._id,
     jobRef: booking.reference,
+    pincode: booking.address.pincode,
     proId: input.proId,
     proName: pro?.name ?? "",
     customerId: booking.customerId,

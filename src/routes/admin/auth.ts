@@ -103,7 +103,7 @@ adminAuthRouter.post(
         id: row._id,
         name: row.name,
         role: row.role,
-        ...(row.area !== undefined ? { area: row.area } : {}),
+        ...(row.pincodes !== undefined ? { pincodes: row.pincodes } : {}),
         sections: row.sections,
       };
     }

@@ -29,7 +29,7 @@ interface TokenPayload {
   sub: string;
   name: string;
   role: Role;
-  area?: string;
+  pincodes?: string[];
   sections?: AdminSection[];
 }
 
@@ -38,7 +38,7 @@ export function signToken(actor: Actor): string {
     sub: actor.id,
     name: actor.name,
     role: actor.role,
-    ...(actor.area !== undefined ? { area: actor.area } : {}),
+    ...(actor.pincodes !== undefined ? { pincodes: actor.pincodes } : {}),
     ...(actor.sections !== undefined
       ? { sections: [...actor.sections] }
       : {}),
@@ -79,7 +79,7 @@ export function verifyToken(token: string): Actor {
     id: p.sub,
     name: typeof p.name === "string" ? p.name : "",
     role: p.role as Role,
-    ...(p.area !== undefined ? { area: p.area } : {}),
+    ...(p.pincodes !== undefined ? { pincodes: p.pincodes } : {}),
     ...(p.sections !== undefined ? { sections: p.sections } : {}),
   };
 }

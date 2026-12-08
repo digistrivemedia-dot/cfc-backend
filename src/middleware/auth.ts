@@ -104,13 +104,13 @@ export function requirePermission(permission: Permission): RequestHandler {
 }
 
 /**
- * The area an actor is confined to, or null for unrestricted.
+ * The pincodes an actor is confined to, or null for unrestricted.
  *
  * Applied **in the query**, never by filtering rows after fetching them: a
  * post-fetch filter means the restricted data was read, counted and paginated
  * before being dropped, so totals leak what the rows themselves do not.
  */
-export function scopeArea(req: Request): string | null {
+export function scopeArea(req: Request): string[] | null {
   return areaScope(actorOf(req));
 }
 

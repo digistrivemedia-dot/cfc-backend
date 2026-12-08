@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import mongoose from "mongoose";
 import type { Actor } from "@cfc/types";
-import { ADMIN_SECTIONS, areaScope, can, canOpen } from "@cfc/types";
+import { ADMIN_SECTIONS, areaScope, can, canCreateRole, canOpen } from "@cfc/types";
 import { createApp } from "./app";
 import { env } from "./env";
 import { SUPER_ADMIN } from "./auth/super-admin";
@@ -361,34 +361,63 @@ async function checkAuth(
     id: "adm_area",
     name: "Area admin",
     role: "area_admin",
-    area: "Srirangam",
-    sections: ["bookings", "quotations", "pros"],
+    pincodes: ["620006"],
+  };
+  const subAdmin: Actor = {
+    id: "adm_sub",
+    name: "Sub admin",
+    role: "sub_admin",
   };
 
-  check("an area admin cannot open settings", () => {
-    assert.equal(canOpen(areaAdmin, "settings"), false);
+  check("an area admin gets the full panel, same as a sub admin", () => {
+    // 2026-12: both roles now open every section — only data scope and the
+    // ability to delegate a login still separate them from a super admin.
+    assert.equal(canOpen(areaAdmin, "settings"), true);
+    assert.equal(canOpen(areaAdmin, "payments"), true);
   });
 
-  check("an area admin has no export permission", () => {
-    // "No external tool or third-party access at this level."
-    assert.equal(can(areaAdmin, "bookings.export"), false);
+  check("an area admin has every permission except managing admins", () => {
+    assert.equal(can(areaAdmin, "bookings.export"), true);
+    assert.equal(can(areaAdmin, "payments.approve_payout"), true);
+    assert.equal(can(areaAdmin, "settings.manage_admins"), false);
   });
 
-  check("an area admin is scoped to their own area in the query", () => {
-    assert.equal(areaScope(areaAdmin), "Srirangam");
+  check("a sub admin has every permission, including managing admins", () => {
+    assert.equal(can(subAdmin, "settings.manage_admins"), true);
   });
 
-  check("a super admin is unscoped", () => {
+  check("an area admin is scoped to their own pincodes in the query", () => {
+    assert.deepEqual(areaScope(areaAdmin), ["620006"]);
+  });
+
+  check("a sub admin and a super admin are both unscoped", () => {
+    assert.equal(areaScope(subAdmin), null);
     assert.equal(areaScope(SUPER_ADMIN), null);
   });
 
+  check("a sub admin may delegate an area admin, not another sub admin", () => {
+    assert.equal(canCreateRole(subAdmin, "area_admin"), true);
+    assert.equal(canCreateRole(subAdmin, "sub_admin"), false);
+  });
+
+  check("an area admin may delegate no one", () => {
+    assert.equal(canCreateRole(areaAdmin, "area_admin"), false);
+    assert.equal(canCreateRole(areaAdmin, "sub_admin"), false);
+  });
+
+  check("a super admin may delegate either", () => {
+    assert.equal(canCreateRole(SUPER_ADMIN, "sub_admin"), true);
+    assert.equal(canCreateRole(SUPER_ADMIN, "area_admin"), true);
+  });
+
   check("a per-person grant cannot widen a role", () => {
-    // A sub-admin handed "settings" by a bad database row still cannot open it:
+    // A role with no sections of its own — "pro" is never shown the admin
+    // panel — still cannot open one by a bad database row handing it out:
     // canOpen intersects the grant with the role rather than replacing it.
     const overreaching: Actor = {
-      id: "adm_bad",
+      id: "pro_bad",
       name: "Over-granted",
-      role: "sub_admin",
+      role: "pro",
       sections: ["settings", "payments", "reports"],
     };
     assert.equal(canOpen(overreaching, "settings"), false);
@@ -5261,18 +5290,16 @@ async function checkEarnings(
       assert.equal(proIssuing.status, 403);
     });
 
-    check("discipline is not delegated to a sub admin", () => {
-      // `pros.approve_kyc` IS delegated and `pros.block` is not, and the
-      // warning route is gated on the second — onboarding someone is
-      // delegated, fining them is not. Asserted against the shared rules.
+    check("a sub admin holds the same discipline permissions as a super admin", () => {
+      // 2026-12: a sub admin is "exactly like admin" except for delegating a
+      // login — onboarding and blocking a pro are both in scope now.
       const subAdmin: Actor = {
         id: "adm_sub",
         name: "Sub admin",
         role: "sub_admin",
-        sections: ["pros"],
       };
       assert.equal(can(subAdmin, "pros.approve_kyc"), true);
-      assert.equal(can(subAdmin, "pros.block"), false);
+      assert.equal(can(subAdmin, "pros.block"), true);
     });
 
     await Pro.deleteOne({ phone: otherPhone });
@@ -5454,7 +5481,7 @@ async function checkPromotions(
     const admin = (await (
       await call("POST", "/admin/users", {
         name: "Selfcheck Sub", email, password: "a-long-enough-password",
-        role: "sub_admin", sections: ["bookings", "settings"],
+        role: "sub_admin", sections: ["bookings"],
       })
     ).json()) as { id?: string; sections?: string[] };
     adminId = admin.id ?? "";
@@ -5462,16 +5489,18 @@ async function checkPromotions(
       assert.ok(adminId);
     });
 
-    check("a granted section cannot widen the role", () => {
-      // "settings" was requested and is stored, but `canOpen` intersects it
-      // with the role's own list, so a sub admin still cannot open it. The
-      // enforcement is in the shared rule, not in validation here.
+    check("an explicit section list narrows a role that would otherwise be full", () => {
+      // 2026-12: a sub admin's role now opens everything, so this is the one
+      // thing left for a per-person grant to prove — requesting only
+      // "bookings" leaves every other section closed, even though the role
+      // itself would allow them. `canOpen` intersects the grant with the
+      // role rather than replacing it.
       const actor: Actor = {
         id: adminId, name: "Selfcheck Sub", role: "sub_admin",
         sections: (admin.sections ?? []) as Actor["sections"],
       };
-      assert.equal(canOpen(actor, "settings"), false);
       assert.equal(canOpen(actor, "bookings"), true);
+      assert.equal(canOpen(actor, "payments"), false);
     });
 
     const stored = await AdminUser.findById(adminId).lean();
@@ -5479,6 +5508,46 @@ async function checkPromotions(
       assert.ok(stored?.passwordHash);
       assert.ok(!stored?.passwordHash.includes("a-long-enough-password"));
     });
+
+    // -- what a sub admin itself may delegate -------------------------------
+    // Its own account, with the role's full default sections — `adminId`
+    // above was deliberately narrowed to `["bookings"]` to prove the
+    // narrowing rule, and a sub admin narrowed off "settings" correctly
+    // cannot reach this endpoint at all. Delegation needs the default.
+    const fullEmail = `full-${email}`;
+    const fullSub = (await (
+      await call("POST", "/admin/users", {
+        name: "Full Sub", email: fullEmail, password: "a-long-enough-password",
+        role: "sub_admin",
+      })
+    ).json()) as { id?: string };
+    const fullSubId = fullSub.id ?? "";
+
+    const subLogin = (await (
+      await call("POST", "/admin/auth/login", { email: fullEmail, password: "a-long-enough-password" }, "")
+    ).json()) as { token?: string };
+    check("the newly created sub admin can sign in", () => {
+      assert.ok(subLogin.token);
+    });
+
+    const subCreatingSub = await call("POST", "/admin/users", {
+      name: "Nested Sub", email: `nested-${email}`,
+      password: "a-long-enough-password", role: "sub_admin", sections: ["bookings"],
+    }, subLogin.token);
+    check("a sub admin cannot create another sub admin", () => {
+      assert.equal(subCreatingSub.status, 403);
+    });
+
+    const subCreatingArea = await call("POST", "/admin/users", {
+      name: "Delegated Area", email: `area-${email}`,
+      password: "a-long-enough-password", role: "area_admin", pincodes: ["620006"],
+    }, subLogin.token);
+    const delegatedArea = (await subCreatingArea.json()) as { id?: string };
+    check("a sub admin can delegate an area admin", () => {
+      assert.equal(subCreatingArea.status, 201);
+    });
+    if (delegatedArea.id) await AdminUser.deleteOne({ _id: delegatedArea.id });
+    if (fullSubId) await AdminUser.deleteOne({ _id: fullSubId });
 
     const revoked = (await (
       await call("POST", `/admin/users/${adminId}/revoke`)

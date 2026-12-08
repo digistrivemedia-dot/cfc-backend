@@ -36,6 +36,13 @@ export interface QuotationDoc {
   bookingId: string;
   /** Copied, so the quote reads correctly even if a reference is reused. */
   jobRef: string;
+  /**
+   * Copied from the booking's `address.pincode` at creation — same reasoning
+   * as `jobRef`. What an area admin's `areaScope` filters on, so it has to
+   * live on the quotation itself rather than require a join back to the
+   * booking on every list and detail read.
+   */
+  pincode: string;
   proId: string;
   proName: string;
   customerId: string;
@@ -172,6 +179,7 @@ const quotationSchema = new Schema<QuotationDoc>(
 
     bookingId: { type: String, required: true, index: true },
     jobRef: { type: String, required: true },
+    pincode: { type: String, required: true, index: true },
     proId: { type: String, required: true, index: true },
     proName: { type: String, default: "" },
     customerId: { type: String, required: true, index: true },

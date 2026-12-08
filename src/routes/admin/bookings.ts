@@ -39,8 +39,12 @@ function buildFilter(req: Parameters<typeof scopeArea>[0]): Record<string, unkno
   const status = typeof q["status"] === "string" ? q["status"] : "all";
   if (status !== "all") filter["status"] = status;
 
-  const area = scopeArea(req) ?? (typeof q["area"] === "string" ? q["area"] : undefined);
-  if (area) filter["address.area"] = area;
+  const pincodes = scopeArea(req);
+  if (pincodes) {
+    filter["address.pincode"] = { $in: pincodes };
+  } else if (typeof q["area"] === "string" && q["area"]) {
+    filter["address.area"] = q["area"];
+  }
 
   const search = typeof q["search"] === "string" ? q["search"].trim() : "";
   if (search) {
@@ -195,8 +199,8 @@ adminBookingsRouter.get("/:id", async (req, res) => {
 
   // Area admins are scoped on the detail route too. Without this, a row they
   // cannot see in the list is still readable by pasting its id.
-  const area = scopeArea(req);
-  if (area && doc.address.area !== area) throw notFound("Booking not found.");
+  const pincodes = scopeArea(req);
+  if (pincodes && !pincodes.includes(doc.address.pincode)) throw notFound("Booking not found.");
 
   res.json(await buildDetail(doc));
 });
@@ -237,8 +241,8 @@ adminBookingsRouter.post(
     const doc = await Booking.findById(id).lean<BookingDoc>();
     if (!doc) throw notFound("Booking not found.");
 
-    const area = scopeArea(req);
-    if (area && doc.address.area !== area) throw notFound("Booking not found.");
+    const pincodes = scopeArea(req);
+    if (pincodes && !pincodes.includes(doc.address.pincode)) throw notFound("Booking not found.");
 
     if (doc.status === "completed" || doc.status === "cancelled") {
       throw conflict(

@@ -45,8 +45,8 @@ async function proNames(docs: BookingDoc[]): Promise<Map<string, string>> {
 
 adminDashboardRouter.get("/kpis", async (req, res) => {
   const since = startOfToday();
-  const area = scopeArea(req);
-  const scoped = area ? { "address.area": area } : {};
+  const pincodes = scopeArea(req);
+  const scoped = pincodes ? { "address.pincode": { $in: pincodes } } : {};
 
   const [newBookingsToday, pendingQuotes, activeJobs, earned] = await Promise.all([
     Booking.countDocuments({ ...scoped, createdAt: { $gte: since } }),
@@ -74,8 +74,8 @@ adminDashboardRouter.get("/feed", async (req, res) => {
   const raw = Number(req.query["limit"]);
   const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 50) : 8;
 
-  const area = scopeArea(req);
-  const docs = await Booking.find(area ? { "address.area": area } : {})
+  const pincodes = scopeArea(req);
+  const docs = await Booking.find(pincodes ? { "address.pincode": { $in: pincodes } } : {})
     .sort({ updatedAt: -1 })
     .limit(limit)
     .lean<BookingDoc[]>();
@@ -117,8 +117,8 @@ adminFinanceRouter.get("/transactions", async (req, res) => {
   if (status === "pending") filter["paid"] = false;
   if (status === "failed" || status === "refunded") filter["_id"] = { $in: [] };
 
-  const area = scopeArea(req);
-  if (area) filter["address.area"] = area;
+  const pincodes = scopeArea(req);
+  if (pincodes) filter["address.pincode"] = { $in: pincodes };
 
   const page = Math.max(1, Number(q["page"]) || 1);
   const pageSize = Math.min(100, Math.max(1, Number(q["pageSize"]) || 20));
@@ -158,9 +158,9 @@ adminFinanceRouter.get("/transactions", async (req, res) => {
  * split it was actually settled on.
  */
 adminFinanceRouter.get("/settlements", async (req, res) => {
-  const area = scopeArea(req);
+  const pincodes = scopeArea(req);
   const docs = await Booking.find({
-    ...(area ? { "address.area": area } : {}),
+    ...(pincodes ? { "address.pincode": { $in: pincodes } } : {}),
     status: "completed",
     settlement: { $ne: null },
   })

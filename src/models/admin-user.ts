@@ -22,8 +22,8 @@ export interface AdminUserDoc {
   passwordHash: string;
   name: string;
   role: "sub_admin" | "area_admin";
-  /** Set for area_admin — the one area they operate in. */
-  area?: string;
+  /** Set for area_admin — the pincodes they operate in. */
+  pincodes?: string[];
   /**
    * Sections this person may open. **Narrows the role's own list and can never
    * widen it** — `canOpen` in `@cfc/types` intersects the two, so a bad row
@@ -53,7 +53,7 @@ const adminUserSchema = new Schema<AdminUserDoc>(
       required: true,
       enum: ["sub_admin", "area_admin"],
     },
-    area: { type: String },
+    pincodes: { type: [String], default: [] },
     sections: {
       type: [String],
       // Constrained to the real section list, so a typo in a seed script or an
