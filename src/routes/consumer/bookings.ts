@@ -1,9 +1,16 @@
 import { Router } from "express";
 import type { BookingStatus, PriceBreakdown } from "@cfc/types";
+import { env } from "../../env";
 import { badRequest, conflict, forbidden, notConfigured, notFound } from "../../error";
 import { actorOf, requireAuth } from "../../middleware/auth";
 import { Service, type ServiceDoc } from "../../models/catalog";
 import { Customer, type AddressSub, type CustomerDoc } from "../../models/customer";
+import {
+  PaymentOrder,
+  type PaymentOrderDoc,
+  type PendingBookingDraft,
+} from "../../models/payment-order";
+import { createOrder, verifySignature } from "../../services/razorpay-checkout";
 import {
   Booking,
   canTransition,
@@ -299,36 +306,26 @@ consumerBookingRouter.get("/coupons", async (_req, res) => {
 
 // -- Placing a booking (Customer 20, 21) --------------------------------------
 
+/** The composite idempotency key used everywhere a booking is created from one. */
+function idempotencyKeyFor(customerId: string, body: Record<string, unknown>): string | undefined {
+  return typeof body["idempotencyKey"] === "string" && body["idempotencyKey"] !== ""
+    ? `${customerId}:${body["idempotencyKey"]}`
+    : undefined;
+}
+
 /**
- * Places the booking.
+ * Parses and validates everything about a booking request that doesn't
+ * depend on *how* it's paid for — service, address, slot, add-ons, coupon.
  *
- * **Idempotent on a client key.** A double-tap on a slow connection must not
- * create two bookings, and a customer charged twice for one job is the worst
- * bug this flow can have. The key is unique in the database, so the second
- * request loses a race rather than being caught by a check that can itself race.
+ * Shared by the direct cash/wallet path below and the Razorpay order-based
+ * online path, so the two cannot drift on what counts as a valid booking
+ * request. Neither redeems the coupon here — that happens once, at the
+ * point money is actually about to move (synchronously below, or at
+ * `/order/:orderId/verify` for the online path), for the same reason
+ * `evaluateCoupon` vs `redeemCoupon` are already two different calls on
+ * `/price`.
  */
-consumerBookingRouter.post("/", async (req, res) => {
-  const customer = await loadCustomer(actorOf(req).id);
-  const body = (req.body ?? {}) as Record<string, unknown>;
-
-  const idempotencyKey =
-    typeof body["idempotencyKey"] === "string" && body["idempotencyKey"] !== ""
-      ? `${customer._id}:${body["idempotencyKey"]}`
-      : undefined;
-
-  if (idempotencyKey) {
-    const already = await Booking.findOne({ idempotencyKey }).lean<BookingDoc>();
-    if (already) {
-      // The same answer as the first time, so a retry is indistinguishable from
-      // a success — which is the whole point of idempotency.
-      res.status(200).json({
-        reference: already.reference,
-        startsAt: already.scheduledAt.toISOString(),
-      });
-      return;
-    }
-  }
-
+async function resolveBookingDraft(customer: CustomerDoc, body: Record<string, unknown>) {
   const service = await loadService(body["serviceId"]);
 
   const addressId = body["addressId"];
@@ -360,23 +357,6 @@ consumerBookingRouter.post("/", async (req, res) => {
     );
   }
 
-  const method = body["paymentMethod"];
-  if (
-    method !== "cash" &&
-    method !== "wallet" &&
-    method !== "upi" &&
-    method !== "card"
-  ) {
-    throw badRequest("Choose how you would like to pay.", "BAD_PAYMENT_METHOD");
-  }
-
-  // Razorpay has no keys (§0.3), so the online methods answer honestly rather
-  // than booking and pretending a payment happened. No fake gateway: a stub
-  // that auto-succeeds is how an untested signature check reaches production.
-  if (method === "upi" || method === "card") {
-    throw notConfigured("Online payment");
-  }
-
   const addOnIds = strList(body, "addOnIds");
   const variantId =
     typeof body["variantId"] === "string" ? body["variantId"] : null;
@@ -386,6 +366,57 @@ consumerBookingRouter.post("/", async (req, res) => {
     typeof body["couponCode"] === "string" && body["couponCode"].trim() !== ""
       ? body["couponCode"].trim().toUpperCase()
       : null;
+
+  return { service, address, scheduledAt, addOnIds, variantId, quantity, couponCode };
+}
+
+/**
+ * Places the booking.
+ *
+ * **Idempotent on a client key.** A double-tap on a slow connection must not
+ * create two bookings, and a customer charged twice for one job is the worst
+ * bug this flow can have. The key is unique in the database, so the second
+ * request loses a race rather than being caught by a check that can itself race.
+ *
+ * Cash and wallet only — both settle (or don't need to) in this same request.
+ * `upi` goes through `/order` + `/order/:orderId/verify` instead, because a
+ * Razorpay payment has to complete *before* the booking can exist: unlike
+ * wallet, there's no balance to check up front, only a payment to wait on.
+ */
+consumerBookingRouter.post("/", async (req, res) => {
+  const customer = await loadCustomer(actorOf(req).id);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+
+  const idempotencyKey = idempotencyKeyFor(customer._id, body);
+
+  if (idempotencyKey) {
+    const already = await Booking.findOne({ idempotencyKey }).lean<BookingDoc>();
+    if (already) {
+      // The same answer as the first time, so a retry is indistinguishable from
+      // a success — which is the whole point of idempotency.
+      res.status(200).json({
+        reference: already.reference,
+        startsAt: already.scheduledAt.toISOString(),
+      });
+      return;
+    }
+  }
+
+  const method = body["paymentMethod"];
+  if (method === "upi" || method === "card") {
+    // Real now, but through the two-step order flow, not this endpoint —
+    // there's no payment to wait on here, only cash/wallet.
+    throw badRequest(
+      "Use the online payment flow for this method.",
+      "USE_ONLINE_FLOW",
+    );
+  }
+  if (method !== "cash" && method !== "wallet") {
+    throw badRequest("Choose how you would like to pay.", "BAD_PAYMENT_METHOD");
+  }
+
+  const { service, address, scheduledAt, addOnIds, variantId, quantity, couponCode } =
+    await resolveBookingDraft(customer, body);
 
   let discountPaise = 0;
   if (couponCode) {
@@ -518,6 +549,230 @@ consumerBookingRouter.post("/", async (req, res) => {
     if (couponCode) await releaseCoupon(couponCode);
     throw err;
   }
+});
+
+/**
+ * Online booking creation, step 1: price the draft and open a Razorpay order.
+ *
+ * No coupon redemption and no booking yet — both wait for `/verify`, because
+ * nothing about this booking is real until the payment is. The draft
+ * (service, address, breakdown — everything `/verify` needs) is frozen onto
+ * the order now, the same way a booking's own `address`/`breakdown` are
+ * frozen at creation: if the customer edits their address or the catalogue
+ * price moves while Checkout is open, `/verify` still creates exactly the
+ * job that was priced and shown here.
+ */
+consumerBookingRouter.post("/order", async (req, res) => {
+  const customer = await loadCustomer(actorOf(req).id);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+
+  const idempotencyKey = idempotencyKeyFor(customer._id, body);
+  if (idempotencyKey) {
+    const already = await Booking.findOne({ idempotencyKey }).lean<BookingDoc>();
+    if (already) {
+      res.status(200).json({
+        alreadyBooked: true,
+        reference: already.reference,
+        startsAt: already.scheduledAt.toISOString(),
+      });
+      return;
+    }
+  }
+
+  const { service, address, scheduledAt, addOnIds, variantId, quantity, couponCode } =
+    await resolveBookingDraft(customer, body);
+
+  // Evaluated, not redeemed — see `resolveBookingDraft`'s own comment on why.
+  let discountPaise = 0;
+  if (couponCode) {
+    const evaluated = await evaluateCoupon(couponCode, customer, service, body);
+    if (!evaluated.ok) {
+      throw conflict(
+        "That coupon is no longer valid for this booking.",
+        "COUPON_INVALID",
+      );
+    }
+    discountPaise = evaluated.discountPaise;
+  }
+
+  const breakdown: PriceBreakdown = priceBooking({
+    service,
+    variantId,
+    addOnIds,
+    quantity,
+    discountPaise,
+    overrideBasePricePaise: overrideFor(service, address),
+  });
+
+  const claimedTotal = body["expectedTotalPaise"];
+  if (typeof claimedTotal === "number" && claimedTotal !== breakdown.totalPaise) {
+    throw conflict(
+      "The price has changed since you started. Please review it again.",
+      "PRICE_CHANGED",
+    );
+  }
+
+  const variant =
+    service.variants.find((v) => v.id === variantId) ??
+    service.variants.find((v) => v.isDefault);
+
+  const draft: PendingBookingDraft = {
+    serviceId: service._id,
+    serviceName: service.name,
+    variantId: variant?.id ?? null,
+    variantName: variant?.name ?? null,
+    addOnIds,
+    quantity,
+    scheduledAt,
+    durationMinutes: durationMinutes({ service, variantId, addOnIds }),
+    address,
+    breakdown,
+    couponCode,
+    notes: typeof body["notes"] === "string" ? body["notes"].trim() : null,
+    customerName: customer.name,
+    customerPhone: customer.phone,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+  };
+
+  const order = await createOrder({
+    amountPaise: breakdown.totalPaise,
+    receipt: `bkgcreate_${customer._id}_${Date.now()}`,
+  });
+
+  const doc = await PaymentOrder.create({
+    _id: newId("pord"),
+    customerId: customer._id,
+    purpose: "booking_create",
+    amountPaise: breakdown.totalPaise,
+    razorpayOrderId: order.id,
+    bookingDraft: draft,
+  });
+
+  res.status(201).json({
+    orderId: doc._id,
+    razorpayOrderId: order.id,
+    amountPaise: breakdown.totalPaise,
+    keyId: env.razorpayKeyId,
+  });
+});
+
+/**
+ * Online booking creation, step 2: verify the payment and create the booking.
+ *
+ * Deduplicated on the same `idempotencyKey` the direct path uses — not a new
+ * mechanism, the existing one. That matters here specifically because this
+ * handler, unlike the pay-later verify endpoints, *creates* a record rather
+ * than settling one that already exists: two concurrent calls for the same
+ * order (a retried request racing the first) must not create two bookings
+ * for one Razorpay payment, and checking for an existing booking by this key
+ * before creating another is what stops that.
+ */
+consumerBookingRouter.post("/order/:orderId/verify", async (req, res) => {
+  const customer = await loadCustomer(actorOf(req).id);
+  const body = (req.body ?? {}) as {
+    razorpay_payment_id?: unknown;
+    razorpay_signature?: unknown;
+  };
+  const paymentId = body.razorpay_payment_id;
+  const signature = body.razorpay_signature;
+  if (typeof paymentId !== "string" || typeof signature !== "string") {
+    throw badRequest("That payment could not be verified.", "BAD_PAYMENT");
+  }
+
+  const order = await PaymentOrder.findOne({
+    _id: req.params.orderId,
+    customerId: customer._id,
+    purpose: "booking_create",
+  }).lean<PaymentOrderDoc>();
+  if (!order || !order.bookingDraft) throw notFound("That payment could not be found.");
+
+  const draft = order.bookingDraft;
+
+  // Already settled — including by a concurrent call that's still mid-flight
+  // below, in which case this looks it up by the same key it was created
+  // under rather than racing to create a second one.
+  const dedupeFilter = order.bookingId
+    ? { _id: order.bookingId }
+    : draft.idempotencyKey
+      ? { idempotencyKey: draft.idempotencyKey }
+      : null;
+
+  if (order.status === "paid" || dedupeFilter) {
+    const existing = dedupeFilter ? await Booking.findOne(dedupeFilter).lean<BookingDoc>() : null;
+    if (existing) {
+      res.status(200).json({ reference: existing.reference, startsAt: existing.scheduledAt.toISOString() });
+      return;
+    }
+    if (order.status === "paid") {
+      // Paid, but genuinely nothing to show — shouldn't happen; the booking
+      // is written before the order is ever marked paid below.
+      throw conflict("That payment is still being processed. Please try again shortly.", "PROCESSING");
+    }
+  }
+
+  const verified = verifySignature({
+    orderId: order.razorpayOrderId,
+    paymentId,
+    signature,
+  });
+  if (!verified) {
+    // Left at `created`, not marked `failed` — same reasoning as the other
+    // two verify endpoints: a bad signature on this call must not block a
+    // later, genuinely valid one for the same order.
+    throw conflict("That payment could not be verified.", "BAD_SIGNATURE");
+  }
+
+  // Claimed atomically, redeemed only now that payment is confirmed. If it's
+  // run out in the meantime, the booking is created anyway — Razorpay has
+  // already captured the discounted amount this draft was priced at, and a
+  // paid customer is never turned away over a coupon counter. The discount
+  // already baked into `draft.breakdown` stands either way; this only
+  // decides whether the campaign's usage count also reflects it.
+  if (draft.couponCode) await redeemCoupon(draft.couponCode);
+
+  const booking = await Booking.create({
+    _id: newId("bkg"),
+    reference: newReference(),
+    customerId: customer._id,
+    customerName: draft.customerName,
+    customerPhone: draft.customerPhone,
+    serviceId: draft.serviceId,
+    serviceName: draft.serviceName,
+    variantId: draft.variantId,
+    variantName: draft.variantName,
+    addOnIds: draft.addOnIds,
+    quantity: draft.quantity,
+    scheduledAt: draft.scheduledAt,
+    durationMinutes: draft.durationMinutes,
+    address: draft.address,
+    breakdown: draft.breakdown,
+    couponCode: draft.couponCode,
+    status: "pending",
+    events: [
+      {
+        at: new Date(),
+        label: "Booking placed",
+        actor: draft.customerName || "Customer",
+      },
+    ],
+    paymentMethod: "upi",
+    paid: true,
+    proId: null,
+    completionOtp: null,
+    notes: draft.notes,
+    ...(draft.idempotencyKey ? { idempotencyKey: draft.idempotencyKey } : {}),
+  });
+
+  await PaymentOrder.updateOne(
+    { _id: order._id, status: "created" },
+    { $set: { status: "paid", razorpayPaymentId: paymentId, bookingId: booking._id } },
+  );
+
+  void dispatch(booking._id).catch((err: unknown) => {
+    console.error(`[dispatch] failed for ${booking.reference}`, err);
+  });
+
+  res.status(201).json({ reference: booking.reference, startsAt: booking.scheduledAt.toISOString() });
 });
 
 // -- The customer's own bookings (Customer 25–29) -----------------------------
@@ -1079,54 +1334,30 @@ function readTenders(body: unknown, duePaise: number): Tender[] {
  * quoted work may still be cancelled, and the agreement is to pay when the
  * work is done.
  */
-consumerBookingRouter.post("/:id/pay", async (req, res) => {
-  const customerId = actorOf(req).id;
-
-  // Checked before anything else loads: a bare `paymentMethod: "upi" | "card"`
-  // (no split) answers honestly regardless of the booking's own state, rather
-  // than a developer learning "online payment doesn't work" only after also
-  // learning something about a booking that was beside the point.
-  const bareMethod = (req.body as { tenders?: unknown; paymentMethod?: unknown })
-    ?.tenders === undefined
-    ? (req.body as { paymentMethod?: unknown })?.paymentMethod
-    : undefined;
-  if (bareMethod === "upi" || bareMethod === "card") {
-    throw notConfigured("Online payment");
-  }
-
-  const booking = await Booking.findOne({
-    _id: req.params.id,
-    customerId,
-  }).lean<BookingDoc>();
-  if (!booking) throw notFound("That booking could not be found.");
-
-  if (booking.status !== "completed") {
-    throw conflict(
-      "You can pay once the professional has finished the job.",
-      "NOT_COMPLETED",
-    );
-  }
-  if (booking.paid) {
-    throw conflict("This job has already been paid for.", "ALREADY_PAID");
-  }
-
+/** What's still owed on a completed job — the whole job, less what's already in. */
+function dueAmountFor(booking: BookingDoc): number {
   const extras = booking.extraCharges.reduce((t, c) => t + c.amountPaise, 0);
   const payable =
     booking.breakdown.totalPaise + extras + (booking.quotedWorkPaise ?? 0);
   // A wallet booking already paid its own total when it was placed.
   const alreadyPaid =
     booking.paymentMethod === "wallet" ? booking.breakdown.totalPaise : 0;
-  const duePaise = payable - alreadyPaid;
+  return payable - alreadyPaid;
+}
 
-  if (duePaise <= 0) {
-    // Nothing outstanding. Marked settled rather than left looking unpaid.
-    await Booking.updateOne({ _id: booking._id }, { $set: { paid: true } });
-    res.json({ paid: true, duePaise: 0 });
-    return;
-  }
-
-  const tenders = readTenders(req.body, duePaise);
-
+/**
+ * Settles a completed job's due amount against one or more tenders.
+ *
+ * Shared by the direct `/:id/pay` (cash/wallet/split, self-declared) and the
+ * Razorpay-verified online leg below — one place that writes `paid`,
+ * `payTenders` and the wallet debit, so the two paths cannot record a
+ * payment two different ways.
+ */
+async function settleTenders(
+  booking: BookingDoc,
+  customerId: string,
+  tenders: Tender[],
+): Promise<{ settled: BookingDoc; walletLeg: Tender | undefined }> {
   const walletLeg = tenders.find((t) => t.method === "wallet");
   if (walletLeg) {
     const balance = await walletBalance(customerId);
@@ -1174,7 +1405,204 @@ consumerBookingRouter.post("/:id/pay", async (req, res) => {
     });
   }
 
+  return { settled, walletLeg };
+}
+
+consumerBookingRouter.post("/:id/pay", async (req, res) => {
+  const customerId = actorOf(req).id;
+
+  // Checked before anything else loads: a bare `paymentMethod: "upi" | "card"`
+  // (no split) answers honestly regardless of the booking's own state, rather
+  // than a developer learning "online payment doesn't work" only after also
+  // learning something about a booking that was beside the point. Online
+  // payment for this leg goes through `/:id/pay/order` + `/verify` instead.
+  const bareMethod = (req.body as { tenders?: unknown; paymentMethod?: unknown })
+    ?.tenders === undefined
+    ? (req.body as { paymentMethod?: unknown })?.paymentMethod
+    : undefined;
+  if (bareMethod === "upi" || bareMethod === "card") {
+    throw notConfigured("Online payment");
+  }
+
+  const booking = await Booking.findOne({
+    _id: req.params.id,
+    customerId,
+  }).lean<BookingDoc>();
+  if (!booking) throw notFound("That booking could not be found.");
+
+  if (booking.status !== "completed") {
+    throw conflict(
+      "You can pay once the professional has finished the job.",
+      "NOT_COMPLETED",
+    );
+  }
+  if (booking.paid) {
+    throw conflict("This job has already been paid for.", "ALREADY_PAID");
+  }
+
+  const duePaise = dueAmountFor(booking);
+
+  if (duePaise <= 0) {
+    // Nothing outstanding. Marked settled rather than left looking unpaid.
+    await Booking.updateOne({ _id: booking._id }, { $set: { paid: true } });
+    res.json({ paid: true, duePaise: 0 });
+    return;
+  }
+
+  const tenders = readTenders(req.body, duePaise);
+  await settleTenders(booking, customerId, tenders);
+
   res.json({ paid: true, duePaise, tenders });
+});
+
+/**
+ * The online leg of `/:id/pay`, step 1: open a Razorpay order for exactly
+ * what's due. The amount is frozen on the order at this moment — the same
+ * figure Razorpay is told, so the two cannot disagree by the time step 2
+ * settles it.
+ */
+consumerBookingRouter.post("/:id/pay/order", async (req, res) => {
+  const customerId = actorOf(req).id;
+
+  const booking = await Booking.findOne({
+    _id: req.params.id,
+    customerId,
+  }).lean<BookingDoc>();
+  if (!booking) throw notFound("That booking could not be found.");
+
+  if (booking.status !== "completed") {
+    throw conflict(
+      "You can pay once the professional has finished the job.",
+      "NOT_COMPLETED",
+    );
+  }
+  if (booking.paid) {
+    throw conflict("This job has already been paid for.", "ALREADY_PAID");
+  }
+
+  const duePaise = dueAmountFor(booking);
+  if (duePaise <= 0) {
+    throw conflict("Nothing is due on this booking.", "NOTHING_DUE");
+  }
+
+  /**
+   * Reuse a still-open order for the same amount rather than mint another.
+   *
+   * Without this, tapping "Pay Online" twice (the app backgrounded mid-
+   * Checkout, a retry after what looked like a stall) opens two Razorpay
+   * orders for the same booking. If the first one's payment actually went
+   * through quietly in the background, the second `/verify` call finds
+   * `booking.paid` already true and returns early — leaving a genuinely
+   * captured Razorpay payment on the second order with nothing in this
+   * booking's ledger pointing at it. Reusing the order when the due amount
+   * hasn't moved removes the common case of that entirely; it's created
+   * fresh only when none is open or the due amount changed underneath it
+   * (e.g. the pro added an extra charge between attempts).
+   */
+  const existing = await PaymentOrder.findOne({
+    customerId,
+    purpose: "booking_pay",
+    bookingId: booking._id,
+    status: "created",
+    amountPaise: duePaise,
+  }).lean<PaymentOrderDoc>();
+
+  if (existing) {
+    res.status(200).json({
+      orderId: existing._id,
+      razorpayOrderId: existing.razorpayOrderId,
+      amountPaise: existing.amountPaise,
+      keyId: env.razorpayKeyId,
+    });
+    return;
+  }
+
+  const order = await createOrder({
+    amountPaise: duePaise,
+    receipt: `bkgpay_${booking._id}_${Date.now()}`,
+  });
+
+  const doc = await PaymentOrder.create({
+    _id: newId("pord"),
+    customerId,
+    purpose: "booking_pay",
+    amountPaise: duePaise,
+    razorpayOrderId: order.id,
+    bookingId: booking._id,
+  });
+
+  res.status(201).json({
+    orderId: doc._id,
+    razorpayOrderId: order.id,
+    amountPaise: duePaise,
+    keyId: env.razorpayKeyId,
+  });
+});
+
+/** The online leg of `/:id/pay`, step 2: verify and settle. */
+consumerBookingRouter.post("/:id/pay/order/:orderId/verify", async (req, res) => {
+  const customerId = actorOf(req).id;
+  const body = (req.body ?? {}) as {
+    razorpay_payment_id?: unknown;
+    razorpay_signature?: unknown;
+  };
+  const paymentId = body.razorpay_payment_id;
+  const signature = body.razorpay_signature;
+  if (typeof paymentId !== "string" || typeof signature !== "string") {
+    throw badRequest("That payment could not be verified.", "BAD_PAYMENT");
+  }
+
+  const order = await PaymentOrder.findOne({
+    _id: req.params.orderId,
+    customerId,
+    purpose: "booking_pay",
+    bookingId: req.params.id,
+  }).lean<PaymentOrderDoc>();
+  if (!order) throw notFound("That payment could not be found.");
+
+  const booking = await Booking.findOne({
+    _id: req.params.id,
+    customerId,
+  }).lean<BookingDoc>();
+  if (!booking) throw notFound("That booking could not be found.");
+
+  if (order.status === "paid" || booking.paid) {
+    // Same answer as the first time — a retry is indistinguishable from a
+    // success, which is the point of checking this before re-verifying.
+    res.json({ paid: true, duePaise: 0 });
+    return;
+  }
+
+  const verified = verifySignature({
+    orderId: order.razorpayOrderId,
+    paymentId,
+    signature,
+  });
+  if (!verified) {
+    // Left at `created`, not marked `failed` — see the identical comment in
+    // `routes/consumer/wallet.ts`'s `/topup/:orderId/verify`. A bad signature
+    // on this call must not permanently block a later, genuinely valid one.
+    throw conflict("That payment could not be verified.", "BAD_SIGNATURE");
+  }
+
+  const claimed = await PaymentOrder.findOneAndUpdate(
+    { _id: order._id, status: "created" },
+    { $set: { status: "paid", razorpayPaymentId: paymentId } },
+    { new: true },
+  );
+  if (!claimed) {
+    // Lost the race to another verify of the same order — same answer either way.
+    res.json({ paid: true, duePaise: 0 });
+    return;
+  }
+
+  // The online leg is recorded as a `upi` tender regardless of which
+  // instrument the customer actually used inside Razorpay's own widget —
+  // the booking's `Tender` shape has no separate "card" method, and nothing
+  // downstream distinguishes them.
+  await settleTenders(booking, customerId, [{ method: "upi", amountPaise: order.amountPaise }]);
+
+  res.json({ paid: true, duePaise: 0 });
 });
 
 consumerBookingRouter.post("/:id/cancel", async (req, res) => {
