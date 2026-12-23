@@ -236,12 +236,28 @@ adminPayoutsRouter.post(
       throw conflict(result.reason, "TRANSFER_FAILED");
     }
 
-    await audit(actor, "payout.paid", {
-      subject: payoutId,
-      detail: { providerPayoutId: result.providerPayoutId },
-    });
+    // RazorpayX payouts are usually asynchronous — `payPayout` only reports
+    // `status: "paid"` once RazorpayX itself confirms it synchronously, which
+    // is uncommon. The more usual outcome is `"approved"`: the transfer was
+    // accepted and is on its way, confirmed later by the webhook
+    // (`routes/webhooks.ts`). The audit action and response both say which.
+    await audit(
+      actor,
+      result.status === "paid" ? "payout.paid" : "payout.transfer_initiated",
+      {
+        subject: payoutId,
+        detail: {
+          providerPayoutId: result.providerPayoutId,
+          providerStatus: result.providerStatus,
+        },
+      },
+    );
 
-    res.json({ ok: true, providerPayoutId: result.providerPayoutId });
+    res.json({
+      ok: true,
+      status: result.status,
+      providerPayoutId: result.providerPayoutId,
+    });
   },
 );
 

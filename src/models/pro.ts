@@ -132,6 +132,17 @@ export interface ProDoc {
     accountLast4: string;
     ifsc: string;
     upiId?: string;
+    /**
+     * RazorpayX ids, cached so a payout doesn't create a duplicate Contact/
+     * Fund Account with RazorpayX every time this pro withdraws. Cleared
+     * whenever the destination they point at changes — `PUT /pro/bank`
+     * replaces the whole `bank` object (so these are dropped for free), and
+     * `PATCH /pro/profile`'s `upiId` branch explicitly unsets
+     * `razorpayUpiFundAccountId` alongside its own `$set`.
+     */
+    razorpayContactId?: string;
+    razorpayBankFundAccountId?: string;
+    razorpayUpiFundAccountId?: string;
   };
   /** Pro 8 — with the exact wording version signed, not just a timestamp. */
   conduct?: { acceptedAt: Date; version: string };
@@ -220,6 +231,9 @@ const proSchema = new Schema<ProDoc>(
           accountLast4: { type: String, required: true },
           ifsc: { type: String, required: true },
           upiId: { type: String },
+          razorpayContactId: { type: String },
+          razorpayBankFundAccountId: { type: String },
+          razorpayUpiFundAccountId: { type: String },
         },
         { _id: false },
       ),

@@ -42,8 +42,14 @@ function rupees(paise: number): string {
  *
  * Calendar-aligned, not rolling: "this week" means since Monday, because that
  * is what a pro means by it. Anything reading a period reads this.
+ *
+ * `undefined` for `"all"` — there is no cutoff, by definition — rather than
+ * some arbitrarily early sentinel date. `settledJobs`'s `from` param is
+ * already optional for exactly this case.
  */
-export function cutoffFor(period: EarningsPeriod): Date {
+export function cutoffFor(period: EarningsPeriod): Date | undefined {
+  if (period === "all") return undefined;
+
   const d = new Date();
   d.setHours(0, 0, 0, 0);
 
@@ -117,6 +123,12 @@ export async function earningsSummary(
  *
  * Days with no work are kept as zero rather than skipped: a gap in a line reads
  * as missing data, a zero reads as a day off, and only one of those is true.
+ *
+ * `"all"` is bucketed by **month**, not day — a pro's whole history can span
+ * years, and a one-bar-per-day axis back to their first job would be both
+ * unreadable and a few thousand empty buckets. Still the same rows the
+ * summary sums, so the two still cannot disagree; only the bucket width
+ * changes.
  */
 export async function earningsSeries(
   proId: string,
@@ -125,8 +137,12 @@ export async function earningsSeries(
   const cutoff = cutoffFor(period);
   const rows = await settledJobs(proId, cutoff);
 
+  if (period === "all") return monthlySeries(rows);
+
+  // Every other period has a real cutoff — only `"all"`, handled above,
+  // returns `undefined`.
   const buckets = new Map<string, { netPaise: number; jobs: number }>();
-  const cursor = new Date(cutoff);
+  const cursor = new Date(cutoff as Date);
   const end = new Date();
   while (cursor <= end) {
     buckets.set(cursor.toDateString(), { netPaise: 0, jobs: 0 });
@@ -160,6 +176,49 @@ export async function earningsSeries(
       jobs: v.jobs,
     };
   });
+}
+
+/** One bucket per calendar month, from the pro's earliest settled job (or
+ * this month, if they have none) through the current one. */
+function monthlySeries(
+  rows: BookingDoc[],
+): { day: string; netPaise: number; jobs: number }[] {
+  const now = new Date();
+  const monthKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}`;
+
+  const dated = rows
+    .map((r) => r.completedAt ?? r.settlement?.at)
+    .filter((d): d is Date => d !== undefined && d !== null);
+  const earliest = dated.length > 0 ? new Date(Math.min(...dated.map((d) => d.getTime()))) : now;
+
+  const buckets = new Map<string, { label: Date; netPaise: number; jobs: number }>();
+  const cursor = new Date(earliest.getFullYear(), earliest.getMonth(), 1);
+  const end = new Date(now.getFullYear(), now.getMonth(), 1);
+  while (cursor <= end) {
+    buckets.set(monthKey(cursor), { label: new Date(cursor), netPaise: 0, jobs: 0 });
+    cursor.setMonth(cursor.getMonth() + 1);
+  }
+
+  for (const row of rows) {
+    const when = row.completedAt ?? row.settlement?.at;
+    if (!when) continue;
+    const bucket = buckets.get(monthKey(when));
+    if (bucket) {
+      bucket.netPaise += row.settlement?.netPaise ?? 0;
+      bucket.jobs += 1;
+    }
+  }
+
+  return [...buckets.values()].map((v) => ({
+    // The year only when the span crosses one — "Jan" eleven times down a
+    // single-year axis is plenty; a multi-year history needs it disambiguated.
+    day: v.label.toLocaleDateString("en-IN", {
+      month: "short",
+      ...(buckets.size > 12 ? { year: "2-digit" as const } : {}),
+    }),
+    netPaise: v.netPaise,
+    jobs: v.jobs,
+  }));
 }
 
 /**

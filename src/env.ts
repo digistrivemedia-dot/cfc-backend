@@ -142,7 +142,7 @@ export const env = {
   geoapifyKey: optional("GEOAPIFY_API_KEY", ""),
 
   /**
-   * RazorpayX, for paying professionals out. **All three or none.**
+   * RazorpayX, for paying professionals out. **All five or none.**
    *
    * A payout moves CFC's own money to someone else's bank account, so this is
    * the one integration where a half-configured state must not be treated as
@@ -150,16 +150,38 @@ export const env = {
    * value is present, and every payout attempt then answers 503 rather than
    * failing somewhere inside a transfer.
    *
+   * `razorpayxKeyId`/`razorpayxKeySecret` are deliberately **separate
+   * variables from `razorpayKeyId`/`razorpayKeySecret` below** (Checkout's),
+   * even though your Razorpay dashboard may issue the same literal key pair
+   * for both products once RazorpayX is activated on the same account — if
+   * so, set both pairs to the same value. The point of keeping them as
+   * distinct env vars is that editing one on the VPS can never silently
+   * change what Checkout uses, regardless of whether the values happen to
+   * match today.
+   *
    * `payoutAccount` is CFC's own RazorpayX account number — the source of the
    * money, not a destination. It is the account the customer's booking money
    * lands in and the account a pro's withdrawal is sent from.
    *
-   * Note that RazorpayX is **activated separately** from Razorpay Checkout;
-   * Checkout keys alone will not authorise a payout.
+   * `webhookSecret` verifies that a payout-status callback
+   * (`routes/webhooks.ts`) really came from Razorpay. It's included in
+   * "configured" on purpose: a payout that can be sent but never confirmed,
+   * because incoming webhooks can't be verified, is stuck forever.
+   */
+  razorpayxKeyId: optional("RAZORPAYX_KEY_ID", ""),
+  razorpayxKeySecret: optional("RAZORPAYX_KEY_SECRET", ""),
+  razorpayxWebhookSecret: optional("RAZORPAYX_WEBHOOK_SECRET", ""),
+  razorpayPayoutAccount: optional("RAZORPAYX_ACCOUNT_NUMBER", ""),
+
+  /**
+   * Razorpay **Checkout**, for customers paying CFC. A different product
+   * from RazorpayX above — see `services/razorpay-checkout.ts` and
+   * `services/razorpay.ts`'s own docstring for why the two must never share
+   * credentials in code, even if your dashboard happens to issue the same
+   * values for both.
    */
   razorpayKeyId: optional("RAZORPAY_KEY_ID", ""),
   razorpayKeySecret: optional("RAZORPAY_KEY_SECRET", ""),
-  razorpayPayoutAccount: optional("RAZORPAYX_ACCOUNT_NUMBER", ""),
 
   /**
    * Browser origins allowed to call the API. The four Next apps in dev.

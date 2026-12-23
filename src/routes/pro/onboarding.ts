@@ -394,6 +394,8 @@ proOnboardingRouter.patch("/profile", requireAuth, async (req, res) => {
 
   const areas = strList(req.body, "areas");
   const experience = (req.body as { experienceYears?: unknown })?.experienceYears;
+  const upiChanging =
+    pro.bank !== undefined && typeof (req.body as { upiId?: unknown })?.upiId === "string";
 
   await Pro.updateOne(
     { _id: pro._id },
@@ -420,12 +422,16 @@ proOnboardingRouter.patch("/profile", requireAuth, async (req, res) => {
          * it, and writing `bank.upiId` into nothing would produce a payout
          * destination with no account behind it.
          */
-        ...(pro.bank && typeof (req.body as { upiId?: unknown })?.upiId === "string"
+        ...(upiChanging
           ? {
               "bank.upiId": String((req.body as { upiId: string }).upiId).trim(),
             }
           : {}),
       },
+      // The UPI id just changed, so any cached RazorpayX fund account for the
+      // *old* one is now pointing at the wrong destination — the bank account's
+      // own contact/fund-account ids are untouched, only the UPI one is stale.
+      ...(upiChanging ? { $unset: { "bank.razorpayUpiFundAccountId": "" } } : {}),
     },
   );
 
@@ -608,6 +614,11 @@ proOnboardingRouter.put("/bank", requireAuth, async (req, res) => {
     { _id: pro._id },
     {
       $set: {
+        // A whole-object replace, not a merge — which is deliberate beyond the
+        // obvious (no stale field survives an edit): it also drops any cached
+        // `razorpayContactId`/`razorpayBankFundAccountId`/
+        // `razorpayUpiFundAccountId` for free, so a changed destination can
+        // never reuse a RazorpayX fund account that pointed at the old one.
         bank: {
           accountName,
           // Encrypted at rest. A payout needs the full number, so it cannot be

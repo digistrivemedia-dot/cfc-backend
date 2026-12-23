@@ -4859,6 +4859,25 @@ async function checkEarnings(
       assert.equal(today.netPaise, totalNet);
     });
 
+    // -- "all time" must agree too, same as "week" above ---------------------
+    const allSummary = (await (
+      await call("GET", "/pro/earnings/summary?period=all", undefined, proToken)
+    ).json()) as { netPaise?: number; jobCount?: number };
+    const allSeries = (await (
+      await call("GET", "/pro/earnings/series?period=all", undefined, proToken)
+    ).json()) as { netPaise: number; jobs: number }[];
+    check("all-time has no cutoff, so it is the same two jobs as this week's", () => {
+      assert.equal(allSummary.netPaise, summary.netPaise);
+      assert.equal(allSummary.jobCount, 2);
+    });
+    check("the all-time chart (bucketed by month) sums to the same headline", () => {
+      assert.equal(
+        allSeries.reduce((t, p) => t + p.netPaise, 0),
+        allSummary.netPaise,
+      );
+      assert.equal(allSeries.reduce((t, p) => t + p.jobs, 0), allSummary.jobCount);
+    });
+
     const badPeriod = await call(
       "GET", "/pro/earnings/summary?period=fortnight", undefined, proToken,
     );
@@ -5095,6 +5114,59 @@ async function checkEarnings(
       assert.equal(stillApproved?.status, "approved");
       assert.ok(stillApproved?.failureReason, "no reason recorded for the operator");
       assert.equal(stillApproved?.paidAt, undefined);
+    });
+
+    // -- the RazorpayX webhook, unkeyed ---------------------------------------
+    const unconfiguredWebhook = await call("POST", "/webhooks/razorpayx", {});
+    check("the RazorpayX webhook answers 503 while unkeyed", () => {
+      // Same honesty as sending a payout: never 200 a webhook this
+      // deployment cannot actually verify a signature against.
+      assert.equal(unconfiguredWebhook.status, 503);
+    });
+
+    // -- cached RazorpayX ids are invalidated when a destination changes -----
+    await Pro.updateOne(
+      { _id: proId },
+      {
+        $set: {
+          "bank.razorpayContactId": "cont_test",
+          "bank.razorpayBankFundAccountId": "fa_test_bank",
+          "bank.razorpayUpiFundAccountId": "fa_test_upi",
+        },
+      },
+    );
+    await call("PUT", "/pro/bank", {
+      accountName: "Earn Pro", accountNumber: "123456789099",
+      ifsc: "HDFC0009999", upiId: "earnpro@okhdfc",
+    }, proToken);
+    const afterBankEdit = await Pro.findById(proId).lean();
+    check("editing bank details clears every cached RazorpayX id", () => {
+      // `PUT /pro/bank` replaces the whole sub-document, so a changed
+      // destination can never reuse a fund account that pointed at the old
+      // one — checked here rather than assumed from reading the route.
+      assert.equal(afterBankEdit?.bank?.razorpayContactId, undefined);
+      assert.equal(afterBankEdit?.bank?.razorpayBankFundAccountId, undefined);
+      assert.equal(afterBankEdit?.bank?.razorpayUpiFundAccountId, undefined);
+    });
+
+    await Pro.updateOne(
+      { _id: proId },
+      {
+        $set: {
+          "bank.razorpayContactId": "cont_test",
+          "bank.razorpayBankFundAccountId": "fa_test_bank",
+          "bank.razorpayUpiFundAccountId": "fa_test_upi",
+        },
+      },
+    );
+    await call("PATCH", "/pro/profile", { upiId: "earnpro2@okhdfc" }, proToken);
+    const afterUpiEdit = await Pro.findById(proId).lean();
+    check("editing only the UPI id clears just its own cached fund account", () => {
+      // The bank account's own contact/fund-account ids are untouched — only
+      // the UPI destination changed.
+      assert.equal(afterUpiEdit?.bank?.razorpayContactId, "cont_test");
+      assert.equal(afterUpiEdit?.bank?.razorpayBankFundAccountId, "fa_test_bank");
+      assert.equal(afterUpiEdit?.bank?.razorpayUpiFundAccountId, undefined);
     });
 
     // -- a rejection has to give the money back -----------------------------

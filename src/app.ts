@@ -5,6 +5,7 @@ import { env } from "./env";
 import { errorHandler, notFoundHandler } from "./error";
 import { PUBLIC_PREFIX, PUBLIC_ROOT } from "./uploads";
 import { publicRouter } from "./routes/public";
+import { webhooksRouter } from "./routes/webhooks";
 import { adminAuthRouter } from "./routes/admin/auth";
 import { adminCatalogRouter } from "./routes/admin/catalog";
 import { adminProsRouter } from "./routes/admin/pros";
@@ -71,6 +72,14 @@ export function createApp(): Express {
       credentials: true,
     }),
   );
+
+  /**
+   * RazorpayX's payout webhook — mounted **before** the global JSON parser
+   * below. `routes/webhooks.ts` verifies a signature over the exact raw
+   * bytes RazorpayX sent; if the global parser consumed and reserialized the
+   * body first, that signature would no longer match.
+   */
+  app.use("/api/webhooks", webhooksRouter);
 
   // A booking draft with add-ons is a few hundred bytes. The default 100kb is
   // already generous; files go through multipart, not JSON.
