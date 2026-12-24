@@ -712,12 +712,32 @@ proJobsRouter.get("/jobs/:id", async (req, res) => {
 proJobsRouter.post("/jobs/:id/start", async (req, res) => {
   const pro = await loadPro(actorOf(req).id);
 
-  const otp = (req.body as { otp?: unknown })?.otp;
-  if (typeof otp !== "string") {
+  const body = req.body as { otp?: unknown; estimatedMinutes?: unknown };
+  if (typeof body.otp !== "string") {
     throw badRequest("Enter the code the customer gives you.", "MISSING_OTP");
   }
 
-  const result = await startJob(pro._id, req.params.id, otp);
+  // Required, not optional — see the file header on `startJob`. Capped at 10
+  // hours: a bigger number than that is a typo, not an estimate.
+  const estimatedMinutes = body.estimatedMinutes;
+  if (
+    typeof estimatedMinutes !== "number" ||
+    !Number.isFinite(estimatedMinutes) ||
+    estimatedMinutes < 1 ||
+    estimatedMinutes > 600
+  ) {
+    throw badRequest(
+      "Say about how long this job will take, in minutes.",
+      "MISSING_ESTIMATE",
+    );
+  }
+
+  const result = await startJob(
+    pro._id,
+    req.params.id,
+    body.otp,
+    Math.round(estimatedMinutes),
+  );
   if (!result.ok) {
     // A wrong code is the customer reading out the wrong number, not a bad
     // transition — distinguished so the screen can mark the field instead of

@@ -27,6 +27,7 @@ import { dispatch } from "../../services/dispatch";
 import { getSettings } from "../../models/settings";
 import { Quotation, type QuotationDoc } from "../../models/quotation";
 import { materialSuppliersFor } from "./quotations";
+import { OpsAlert } from "../../models/ops-alert";
 
 /** Paise as plain rupees, for a timeline label. */
 function rupeesOf(paise: number): string {
@@ -860,6 +861,17 @@ function projectBooking(b: BookingDoc) {
     quotedWorkPaise: b.quotedWorkPaise ?? 0,
 
     /**
+     * The "has the pro left?" check, ten minutes after completion.
+     *
+     * `asked` and not yet `responded` is what tells the app to show the
+     * prompt — see `sweepJobWatch`. Never re-asked once answered.
+     */
+    departureCheck: {
+      asked: Boolean(b.departureCheck?.askedAt),
+      responded: Boolean(b.departureCheck?.respondedAt),
+    },
+
+    /**
      * What the whole job comes to, and what is still outstanding.
      *
      * Arithmetic, not a new money rule: the booking as invoiced, plus what was
@@ -1658,6 +1670,76 @@ consumerBookingRouter.post("/:id/cancel", async (req, res) => {
   }
 
   if (booking.couponCode) await releaseCoupon(booking.couponCode);
+
+  res.status(204).end();
+});
+
+/**
+ * Answers the "has the pro left?" check `sweepJobWatch` raised ten minutes
+ * after completion.
+ *
+ * `stillThere: true` is the one answer that matters operationally — it means
+ * a pro is at a customer's home after the job they were there for is already
+ * closed, which is exactly the thing an admin needs to know about. The reason
+ * is required in that case for the same reason an admin's status override
+ * requires one: "still there" with nothing else is not actionable.
+ */
+consumerBookingRouter.post("/:id/departure-response", async (req, res) => {
+  const actor = actorOf(req);
+  const { id } = req.params;
+  const body = (req.body ?? {}) as { stillThere?: unknown; reason?: unknown };
+
+  if (typeof body.stillThere !== "boolean") {
+    throw badRequest("Say whether the professional has left.", "MISSING_ANSWER");
+  }
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+  if (body.stillThere && reason.length < 3) {
+    throw badRequest("Say why they're still there.", "MISSING_REASON");
+  }
+
+  const booking = await Booking.findOne({
+    customerId: actor.id,
+    $or: [{ _id: id }, { reference: id }],
+  }).lean<BookingDoc>();
+  if (!booking) throw notFound("That booking could not be found.");
+
+  if (!booking.departureCheck?.askedAt) {
+    throw conflict("Nothing to answer on this booking yet.", "NOT_ASKED");
+  }
+  if (booking.departureCheck.respondedAt) {
+    throw conflict("You already answered this.", "ALREADY_ANSWERED");
+  }
+
+  const respondedAt = new Date();
+  await Booking.updateOne(
+    { _id: booking._id },
+    {
+      $set: {
+        "departureCheck.respondedAt": respondedAt,
+        "departureCheck.stillThere": body.stillThere,
+        ...(body.stillThere ? { "departureCheck.reason": reason } : {}),
+      },
+    },
+  );
+
+  if (body.stillThere) {
+    const pro = booking.proId
+      ? await Pro.findById(booking.proId).select({ name: 1 }).lean<Pick<ProDoc, "name">>()
+      : null;
+    await OpsAlert.create({
+      _id: newId("alr"),
+      kind: "pro_overstay",
+      bookingId: booking._id,
+      bookingReference: booking.reference,
+      serviceName: booking.serviceName,
+      area: booking.address.area,
+      pincode: booking.address.pincode,
+      proId: booking.proId,
+      proName: pro?.name ?? null,
+      detail: `Customer says the professional is still there, 10+ min after completion — "${reason}"`,
+      at: respondedAt,
+    });
+  }
 
   res.status(204).end();
 });

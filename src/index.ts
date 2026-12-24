@@ -4,6 +4,7 @@ import { describe, env } from "./env";
 import { ensureUploadDirs } from "./uploads";
 import { warmSuperAdmin } from "./auth/super-admin";
 import { sweepDispatch } from "./services/dispatch";
+import { sweepJobWatch } from "./services/job-watch";
 
 /**
  * Boot.
@@ -60,6 +61,11 @@ async function main(): Promise<void> {
       // Logged and swallowed: a failed sweep must not kill the timer, or
       // dispatch silently stops escalating for the life of the process.
       console.error("[dispatch] sweep failed", err);
+    });
+    // Job overrun + post-completion departure check. Same timer, not a second
+    // one — see the `ponytail:` note above.
+    void sweepJobWatch().catch((err: unknown) => {
+      console.error("[job-watch] sweep failed", err);
     });
   }, 10_000);
   sweep.unref();

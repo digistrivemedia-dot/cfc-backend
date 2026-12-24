@@ -133,6 +133,16 @@ export async function startJob(
    * is that connection.
    */
   otp: string,
+  /**
+   * How long the pro expects this job to take, in minutes.
+   *
+   * Typed in the same step as the OTP, not after — an estimate asked for once
+   * the job is already running late is one the pro backdates to match
+   * reality. `sweepJobWatch` raises an admin alert once the job has run more
+   * than 30% past it, which only means anything if the number was honest
+   * going in.
+   */
+  estimatedMinutes: number,
 ): Promise<StartResult> {
   const booking = await Booking.findOne({
     _id: bookingId,
@@ -160,12 +170,13 @@ export async function startJob(
     };
   }
 
+  const startedAt = new Date();
   const updated = await Booking.findOneAndUpdate(
     // Guarded on the current status, so two taps cannot both transition.
     { _id: bookingId, proId, status: "assigned" },
     {
-      $set: { status: "in_progress" },
-      $push: { events: { at: new Date(), label: "Work started", actor: "Professional" } },
+      $set: { status: "in_progress", estimatedMinutes, startedAt },
+      $push: { events: { at: startedAt, label: "Work started", actor: "Professional" } },
     },
     { new: true },
   ).lean<BookingDoc>();

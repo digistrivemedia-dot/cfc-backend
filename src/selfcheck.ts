@@ -28,6 +28,7 @@ import { Settings, SETTINGS_ID } from "./models/settings";
 import { AdminUser } from "./models/admin-user";
 import { Service as ServiceModel } from "./models/catalog";
 import { Payout } from "./services/payout";
+import { OpsAlert } from "./models/ops-alert";
 
 /**
  * Stage A's runnable check. `pnpm --filter @cfc/server test`
@@ -190,6 +191,7 @@ async function main(): Promise<void> {
     await checkEarnings(base, token, check);
     await checkPromotions(base, token, check);
     await checkSupport(base, token, check);
+    await checkJobWatch(base, token, check);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await disconnect();
@@ -2719,8 +2721,15 @@ async function checkLifecycle(
     });
 
     // -- start --------------------------------------------------------------
+    const noEstimate = await call(
+      "POST", `/pro/jobs/${bookingId}/start`, { otp: realStartOtp }, proToken,
+    );
+    check("starting without an estimate is refused", () => {
+      assert.equal(noEstimate.status, 400);
+    });
+
     const wrongStart = await call(
-      "POST", `/pro/jobs/${bookingId}/start`, { otp: "0000" }, proToken,
+      "POST", `/pro/jobs/${bookingId}/start`, { otp: "0000", estimatedMinutes: 60 }, proToken,
     );
     check("starting with the wrong code is refused", () => {
       // The gate: a job used to start on the pro's word alone, with nothing
@@ -2734,14 +2743,20 @@ async function checkLifecycle(
     });
 
     const started = await call(
-      "POST", `/pro/jobs/${bookingId}/start`, { otp: realStartOtp }, proToken,
+      "POST", `/pro/jobs/${bookingId}/start`, { otp: realStartOtp, estimatedMinutes: 60 }, proToken,
     );
     check("the pro can start the job with the customer's code", () => {
       assert.equal(started.status, 200);
     });
 
+    const startedBooking = await Booking.findById(bookingId).lean();
+    check("the pro's estimate and start time are recorded", () => {
+      assert.equal(startedBooking?.estimatedMinutes, 60);
+      assert.ok(startedBooking?.startedAt instanceof Date);
+    });
+
     const twice = await call(
-      "POST", `/pro/jobs/${bookingId}/start`, { otp: realStartOtp }, proToken,
+      "POST", `/pro/jobs/${bookingId}/start`, { otp: realStartOtp, estimatedMinutes: 60 }, proToken,
     );
     check("starting twice is refused by the state machine", () => {
       assert.equal(twice.status, 409);
@@ -3714,7 +3729,7 @@ async function checkQuotations(
     await call(
       "POST",
       `/pro/jobs/${bookingId}/start`,
-      { otp: booking?.startOtp ?? "" },
+      { otp: booking?.startOtp ?? "", estimatedMinutes: 60 },
       proToken,
     );
 
@@ -4474,7 +4489,7 @@ async function checkQuotations(
     await call(
       "POST",
       `/pro/jobs/${bookingId2}/start`,
-      { otp: booking2?.startOtp ?? "" },
+      { otp: booking2?.startOtp ?? "", estimatedMinutes: 60 },
       proToken,
     );
     await upload(`/pro/jobs/${bookingId2}/photos`, { stage: "before" }, proToken);
@@ -4712,7 +4727,7 @@ async function checkEarnings(
       await call(
         "POST",
         `/pro/jobs/${id}/start`,
-        { otp: booking?.startOtp ?? "" },
+        { otp: booking?.startOtp ?? "", estimatedMinutes: 60 },
         proToken,
       );
       await upload(`/pro/jobs/${id}/photos`, { stage: "after" }, proToken);
@@ -5858,6 +5873,282 @@ async function checkSupport(
       { _id: SETTINGS_ID },
       { $set: { supportPhone: "", supportHours: "" } },
     );
+    resetRateLimits();
+  }
+}
+
+/**
+ * The job-safety sweep — an overrunning job alerting the right admins, and a
+ * customer's "still there?" answer doing the same.
+ *
+ * Each planted violation is a real one the feature exists to catch: a job
+ * that quietly runs 30% past the pro's own estimate, and a pro who lingers at
+ * a customer's home after the job is marked done. Area scoping is asserted
+ * with a real area admin — a scope that has never been tried is the one
+ * `ADMIN-SUMMARY.md` already burned this codebase on once.
+ */
+async function checkJobWatch(
+  base: string,
+  adminToken: string,
+  check: (name: string, fn: () => void) => void,
+): Promise<void> {
+  console.info("[selfcheck] job-watch alerts");
+
+  const api = (p: string) => `${base}/api${p}`;
+  const call = (method: string, p: string, body?: unknown, token = adminToken) =>
+    fetch(api(p), {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+  const stamp = String(Date.now()).slice(-8);
+  const custPhone = `+9182${stamp}`;
+  const proPhone = `+9181${stamp}`;
+  const email = `selfcheck-jw-${stamp}@cfc.test`;
+
+  let categoryId = "";
+  let subCategoryId = "";
+  let serviceId = "";
+  let proId = "";
+  let bookingId = "";
+  let areaAdminId = "";
+
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const upload = async (path: string, fields: Record<string, string>, token: string) => {
+    const form = new FormData();
+    form.append("file", new Blob([png], { type: "image/png" }), "shot.png");
+    for (const [k, v] of Object.entries(fields)) form.append(k, v);
+    return fetch(api(path), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
+  };
+
+  resetRateLimits();
+
+  try {
+    // -- setup: a service, one approved pro, one customer, one booking ------
+    const cat = (await (
+      await call("POST", "/admin/catalog/categories", { name: `__jw ${stamp}` })
+    ).json()) as { id: string };
+    categoryId = cat.id;
+    const sub = (await (
+      await call("POST", "/admin/catalog/sub-categories", { name: "__jw sub", categoryId })
+    ).json()) as { id: string };
+    subCategoryId = sub.id;
+    const svc = (await (
+      await call("POST", "/admin/catalog/services", {
+        name: "__jw service", subCategoryId,
+        basePricePaise: 150_000, platformFeePaise: 15_000,
+        variants: [{ name: "Standard", priceDeltaPaise: 0, durationMinutes: 60, isDefault: true }],
+      })
+    ).json()) as { id: string };
+    serviceId = svc.id;
+
+    await call("POST", "/pro/otp/send", { phone: proPhone }, "");
+    const pv = (await (
+      await call("POST", "/pro/otp/verify", { phone: proPhone, code: env.masterOtp }, "")
+    ).json()) as { token?: string };
+    const reg = (await (
+      await call("POST", "/pro/register", {
+        name: "Job-Watch Pro", serviceIds: [serviceId], areas: ["Srirangam"],
+      }, pv.token)
+    ).json()) as { proId?: string; token?: string };
+    proId = reg.proId ?? "";
+    const proToken = reg.token ?? pv.token ?? "";
+
+    for (const type of ["aadhaar_front", "aadhaar_back", "pan", "selfie"]) {
+      await upload("/pro/documents", { type }, proToken);
+      await call("PATCH", `/admin/pros/${proId}/documents/${type}`, { status: "approved" });
+    }
+    await call("PUT", "/pro/bank", {
+      accountName: "Job-Watch Pro", accountNumber: "123456789012", ifsc: "HDFC0001234",
+    }, proToken);
+    await call("POST", "/pro/conduct", {}, proToken);
+    await call("POST", `/admin/pros/${proId}/approve`, {});
+    await call("PUT", "/pro/online", { online: true }, proToken);
+
+    await call("POST", "/consumer/auth/otp/send", { phone: custPhone }, "");
+    const custToken = ((await (
+      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: env.masterOtp }, "")
+    ).json()) as { token?: string }).token ?? "";
+    const addr = (await (
+      await call("PUT", "/consumer/addresses", {
+        label: "home", line1: "42 Kaveri Nagar", area: "Srirangam",
+        city: "Tiruchirappalli", state: "Tamil Nadu", pincode: "620006",
+        point: { lat: 10.85, lng: 78.68 },
+      }, custToken)
+    ).json()) as { id: string };
+
+    const bk = (await (
+      await call("POST", "/consumer/bookings", {
+        serviceId, addressId: addr.id,
+        startsAt: new Date(Date.now() + 26 * 3_600_000).toISOString(),
+        paymentMethod: "cash", idempotencyKey: `jw-${stamp}`,
+      }, custToken)
+    ).json()) as { reference?: string };
+
+    const offer = await waitFor("an offer to reach the job-watch pro", async () => {
+      const next = (await (
+        await call("GET", "/pro/offers/next", undefined, proToken)
+      ).json()) as { offerId?: string } | null;
+      return next?.offerId ? next : null;
+    });
+    await call("POST", `/pro/offers/${offer?.offerId}/accept`, {}, proToken);
+
+    const booking = await Booking.findOne({ reference: bk.reference }).lean();
+    bookingId = booking?._id ?? "";
+    const realStartOtp = booking?.startOtp ?? "";
+
+    // -- an area admin scoped to a pincode this booking is not in ------------
+    const areaAdmin = (await (
+      await call("POST", "/admin/users", {
+        name: "Job-Watch Area Admin", email, password: "a-long-enough-password",
+        role: "area_admin", pincodes: ["999999"],
+      })
+    ).json()) as { id?: string };
+    areaAdminId = areaAdmin.id ?? "";
+    const areaAdminToken = ((await (
+      await call("POST", "/admin/auth/login", { email, password: "a-long-enough-password" }, "")
+    ).json()) as { token?: string }).token ?? "";
+
+    // -- 1. the job overruns its own estimate --------------------------------
+    await call(
+      "POST", `/pro/jobs/${bookingId}/start`,
+      { otp: realStartOtp, estimatedMinutes: 10 }, proToken,
+    );
+
+    // Backdated directly rather than waiting 13 real minutes for the 30%
+    // threshold on a 10-minute estimate to pass.
+    await Booking.updateOne(
+      { _id: bookingId },
+      { $set: { startedAt: new Date(Date.now() - 20 * 60_000) } },
+    );
+
+    const sweep1 = (await (
+      await call("POST", "/admin/alerts/sweep", {})
+    ).json()) as { overrunAlerted?: number; departureAsked?: number };
+    check("the sweep raises an overrun alert for a job past 130% of its estimate", () => {
+      assert.ok((sweep1.overrunAlerted ?? 0) >= 1, JSON.stringify(sweep1));
+    });
+
+    const alertsForAdmin = (await (
+      await call("GET", "/admin/alerts")
+    ).json()) as { id: string; kind: string; bookingReference: string }[];
+    const overrunAlert = alertsForAdmin.find(
+      (a) => a.bookingReference === bk.reference && a.kind === "job_overrun",
+    );
+    check("the super admin sees the overrun alert", () => {
+      assert.ok(overrunAlert, JSON.stringify(alertsForAdmin));
+    });
+
+    const alertsForAreaAdmin = (await (
+      await call("GET", "/admin/alerts", undefined, areaAdminToken)
+    ).json()) as { bookingReference: string }[];
+    check("an area admin scoped to a different pincode does not see it", () => {
+      assert.ok(!alertsForAreaAdmin.some((a) => a.bookingReference === bk.reference));
+    });
+
+    if (overrunAlert) {
+      const ack = await call("POST", `/admin/alerts/${overrunAlert.id}/acknowledge`, {});
+      check("an admin can acknowledge the overrun alert", () => {
+        assert.equal(ack.status, 204);
+      });
+      const afterAck = (await (
+        await call("GET", "/admin/alerts")
+      ).json()) as { bookingReference: string }[];
+      check("an acknowledged alert drops off the queue", () => {
+        assert.ok(!afterAck.some((a) => a.bookingReference === bk.reference));
+      });
+    }
+
+    // -- 2. ten minutes after completion, the customer is asked -------------
+    await upload(`/pro/jobs/${bookingId}/photos`, { stage: "after" }, proToken);
+    const realCompletionOtp = (await Booking.findById(bookingId).lean())?.completionOtp ?? "";
+    await call(
+      "POST", `/pro/jobs/${bookingId}/complete`, { otp: realCompletionOtp }, proToken,
+    );
+
+    await Booking.updateOne(
+      { _id: bookingId },
+      { $set: { completedAt: new Date(Date.now() - 15 * 60_000) } },
+    );
+
+    const sweep2 = (await (
+      await call("POST", "/admin/alerts/sweep", {})
+    ).json()) as { overrunAlerted?: number; departureAsked?: number };
+    check("the sweep asks the customer once completion is ten minutes old", () => {
+      assert.ok((sweep2.departureAsked ?? 0) >= 1, JSON.stringify(sweep2));
+    });
+
+    const askedBooking = await Booking.findById(bookingId).lean();
+    check("the booking records that the question was asked", () => {
+      assert.ok(askedBooking?.departureCheck?.askedAt);
+    });
+
+    const custNotification = await Notification.findOne({
+      recipientId: askedBooking?.customerId,
+      kind: "departure_check",
+    }).lean();
+    check("the customer gets a notification asking if the pro has left", () => {
+      assert.ok(custNotification);
+    });
+
+    const noReason = await call(
+      "POST", `/consumer/bookings/${bookingId}/departure-response`,
+      { stillThere: true }, custToken,
+    );
+    check("saying the pro is still there with no reason is refused", () => {
+      assert.equal(noReason.status, 400);
+    });
+
+    const stillThere = await call(
+      "POST", `/consumer/bookings/${bookingId}/departure-response`,
+      { stillThere: true, reason: "Still fixing a leak he found." }, custToken,
+    );
+    check("the customer can report the pro is still there", () => {
+      assert.equal(stillThere.status, 204);
+    });
+
+    const alertsAfterOverstay = (await (
+      await call("GET", "/admin/alerts")
+    ).json()) as { kind: string; bookingReference: string; detail: string }[];
+    const overstayAlert = alertsAfterOverstay.find(
+      (a) => a.bookingReference === bk.reference && a.kind === "pro_overstay",
+    );
+    check("the overstay report reaches the admin alert queue", () => {
+      assert.ok(overstayAlert, JSON.stringify(alertsAfterOverstay));
+      assert.ok(overstayAlert?.detail.includes("Still fixing a leak"));
+    });
+
+    const answerTwice = await call(
+      "POST", `/consumer/bookings/${bookingId}/departure-response`,
+      { stillThere: false }, custToken,
+    );
+    check("the same booking cannot be answered twice", () => {
+      assert.equal(answerTwice.status, 409);
+    });
+  } finally {
+    if (bookingId) await OpsAlert.deleteMany({ bookingId });
+    if (areaAdminId) await AdminUser.deleteOne({ _id: areaAdminId });
+    const cust = await Customer.findOne({ phone: custPhone }).select({ _id: 1 }).lean();
+    await Notification.deleteMany({
+      recipientId: { $in: [proId, cust?._id ?? ""] },
+    });
+    await Booking.deleteMany({ customerPhone: custPhone });
+    await Customer.deleteOne({ phone: custPhone });
+    await Pro.deleteMany({ phone: proPhone });
+    if (serviceId) await call("DELETE", `/admin/catalog/services/${serviceId}`);
+    if (subCategoryId) await call("DELETE", `/admin/catalog/sub-categories/${subCategoryId}`);
+    if (categoryId) await call("DELETE", `/admin/catalog/categories/${categoryId}`);
     resetRateLimits();
   }
 }

@@ -12,6 +12,7 @@ import { adminProsRouter } from "./routes/admin/pros";
 import { adminCustomersRouter } from "./routes/admin/customers";
 import { adminBookingsRouter } from "./routes/admin/bookings";
 import { adminDispatchRouter } from "./routes/admin/dispatch";
+import { adminAlertsRouter } from "./routes/admin/alerts";
 import { adminQuotationsRouter } from "./routes/admin/quotations";
 import { adminPayoutsRouter } from "./routes/admin/payouts";
 import { adminDashboardRouter, adminFinanceRouter } from "./routes/admin/finance";
@@ -133,6 +134,7 @@ export function createApp(): Express {
   app.use("/api/admin/customers", adminCustomersRouter);
   app.use("/api/admin/bookings", adminBookingsRouter);
   app.use("/api/admin/dispatch", adminDispatchRouter);
+  app.use("/api/admin/alerts", adminAlertsRouter);
   app.use("/api/admin/quotations", adminQuotationsRouter);
   app.use("/api/admin/payouts", adminPayoutsRouter);
   app.use("/api/admin/dashboard", adminDashboardRouter);

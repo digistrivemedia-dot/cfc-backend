@@ -112,6 +112,34 @@ export interface BookingDoc {
    */
   payTenders: { method: "cash" | "upi" | "wallet"; amountPaise: number; at: Date }[];
 
+  /**
+   * What the pro typed, in minutes, when they started the job.
+   *
+   * Collected at the same moment as the start OTP — Pro 15 — because an
+   * estimate asked for later is one the pro backdates to match however long
+   * the job actually took. Null on any job started before this existed.
+   */
+  estimatedMinutes: number | null;
+  /** When `assigned → in_progress` happened. Null until the pro starts the job. */
+  startedAt?: Date;
+
+  /**
+   * The post-completion "has the pro actually left?" check.
+   *
+   * Asked once, ten minutes after `completedAt` — see `sweepJobWatch`. A pro
+   * who lingers after the customer's code has already closed the job is a
+   * safety concern the completion event itself cannot see, so this is a
+   * second, independent signal from the customer.
+   */
+  departureCheck?: {
+    askedAt: Date;
+    respondedAt?: Date;
+    /** True means the customer said the pro is still there. */
+    stillThere?: boolean;
+    /** Required when `stillThere` is true — what the customer said when asked. */
+    reason?: string;
+  };
+
   /** Null until dispatch assigns one. Phase 6. */
   proId: string | null;
   /**
@@ -285,6 +313,21 @@ const bookingSchema = new Schema<BookingDoc>(
         ),
       ],
       default: [],
+    },
+
+    estimatedMinutes: { type: Number, default: null },
+    startedAt: { type: Date },
+    departureCheck: {
+      type: new Schema(
+        {
+          askedAt: { type: Date, required: true },
+          respondedAt: { type: Date },
+          stillThere: { type: Boolean },
+          reason: { type: String },
+        },
+        { _id: false },
+      ),
+      required: false,
     },
 
     proId: { type: String, default: null, index: true },
