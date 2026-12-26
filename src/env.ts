@@ -28,12 +28,6 @@ function optional(name: string, fallback: string): string {
   return value === undefined || value.trim() === "" ? fallback : value.trim();
 }
 
-function bool(name: string, fallback: boolean): boolean {
-  const value = process.env[name]?.trim().toLowerCase();
-  if (value === undefined || value === "") return fallback;
-  return value === "true" || value === "1" || value === "yes";
-}
-
 function int(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
   if (raw === undefined || raw === "") return fallback;
@@ -84,19 +78,6 @@ export const env = {
    */
   superAdminEmail: required("SUPER_ADMIN_EMAIL"),
   superAdminPassword: required("SUPER_ADMIN_PASSWORD"),
-
-  /**
-   * Accept the master OTP while the DLT registration is outstanding.
-   *
-   * The OTP flow is real either way — generated, hashed, expiring, rate
-   * limited. This only decides whether `AUTH_MASTER_OTP` is also accepted and
-   * whether an SMS is actually dispatched.
-   *
-   * **Must be false in production.** Asserted at boot below, not left to
-   * a deployment checklist.
-   */
-  dummyOtp: bool("AUTH_DUMMY_OTP", !isProduction),
-  masterOtp: optional("AUTH_MASTER_OTP", "123456"),
 
   uploadRoot,
 
@@ -184,6 +165,26 @@ export const env = {
   razorpayKeySecret: optional("RAZORPAY_KEY_SECRET", ""),
 
   /**
+   * The SMS gateway that delivers every OTP.
+   *
+   * **Required**, unlike RazorpayX above — a payout feature can be absent and
+   * the rest of the platform still works; a login feature with nothing behind
+   * it locks out every customer, pro and merchant at once, silently, the kind
+   * of broken this file's own opening comment says a default must never hide.
+   *
+   * `smsDltContentId` is the DLT-approved template's Content ID — the exact
+   * message text it corresponds to is hardcoded in `auth/otp.ts` itself, not
+   * configurable here, because changing the wording without re-registering
+   * the template with the telecom operator gets the message silently
+   * rejected at the carrier, not at this API.
+   */
+  smsApiHost: required("SMS_API_HOST"),
+  smsApiUsername: required("SMS_API_USERNAME"),
+  smsApiPassword: required("SMS_API_PASSWORD"),
+  smsSenderId: required("SMS_SENDER_ID"),
+  smsDltContentId: required("SMS_DLT_CONTENT_ID"),
+
+  /**
    * Browser origins allowed to call the API. The four Next apps in dev.
    *
    * An allowlist rather than `*` from the first commit: these endpoints carry
@@ -199,13 +200,6 @@ export const env = {
     .filter(Boolean),
 } as const;
 
-if (env.isProduction && env.dummyOtp) {
-  throw new Error(
-    "AUTH_DUMMY_OTP must not be true in production — it accepts a master OTP " +
-      "for every account. Set it to false and configure MSG91.",
-  );
-}
-
 /** What boot prints. Names the configuration without revealing any of it. */
 export function describe(): Record<string, string | number | boolean> {
   return {
@@ -214,7 +208,6 @@ export function describe(): Record<string, string | number | boolean> {
     // Host and database only — the credentials in the URI stay out of logs.
     mongo: env.mongoUri.replace(/\/\/[^@]*@/, "//<redacted>@"),
     uploadRoot: env.uploadRoot,
-    dummyOtp: env.dummyOtp,
     corsOrigins: env.corsOrigins.join(" "),
   };
 }

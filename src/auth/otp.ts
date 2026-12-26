@@ -6,20 +6,23 @@ import { ApiError, badRequest } from "../error";
 /**
  * One-time passwords.
  *
- * **The delivery is dummied; the flow is not** (§0.2). Until the client's DLT
- * templates are registered there is no SMS, but everything around it is what
- * production will run: a random code, hashed at rest, a short expiry, an
- * attempt cap, and a resend lock.
+ * **Real end to end**: a random code, hashed at rest, a short expiry, an
+ * attempt cap, a resend lock, and real SMS delivery via `sendSms()` below.
  *
- * The three rules that are not negotiable while `AUTH_DUMMY_OTP` is on:
+ * The three rules that are not negotiable:
  *
  *   the code is **never** returned in a response
  *   the code is **never** logged above debug
- *   production **refuses to boot** with the dummy flag set (see env.ts)
+ *   the test bypass below can only be switched on by `selfcheck.ts` calling
+ *   `enableOtpTestBypass()` directly — there is no environment variable that
+ *   enables it, so a real server can never have it on by misconfiguration
  *
  * That is P0 blocker B1. A dummy that prints the code on screen is the blocker
  * itself, not a way around it — which is exactly what `auth-dialog.tsx` did and
- * why the docs mark it *"never ship."*
+ * why the docs mark it *"never ship."* The previous version of this file took
+ * that bypass from `AUTH_DUMMY_OTP`, an environment variable — reachable by
+ * anyone who could edit a `.env` file on any server. It is a function call
+ * from one specific file instead, now that real delivery works.
  *
  * Shared by the pro, customer and merchant flows. `purpose` keeps them separate
  * so a code sent to sign in as a customer cannot be replayed to register as a
@@ -34,6 +37,25 @@ export const RESEND_SECONDS = 30;
 
 /** Wrong guesses allowed before the code is burned. */
 const MAX_ATTEMPTS = 5;
+
+/**
+ * `selfcheck.ts`'s bypass. Module-private state, not configuration — see the
+ * file-level comment above for why that distinction is the whole point.
+ */
+let testBypassActive = false;
+
+/** Called once, only by `selfcheck.ts`, before it runs any OTP assertion. */
+export function enableOtpTestBypass(): void {
+  testBypassActive = true;
+}
+
+/** Read by `middleware/rate-limit.ts`, which also relaxes while this is on. */
+export function isOtpTestBypassActive(): boolean {
+  return testBypassActive;
+}
+
+/** The code `selfcheck.ts` submits while the bypass is active. */
+export const TEST_MASTER_OTP = "123456";
 
 export type OtpPurpose = "pro" | "customer" | "merchant";
 
@@ -97,6 +119,68 @@ export function normalisePhone(raw: unknown): string {
 }
 
 /**
+ * The DLT-registered OTP template, verbatim. Registered under header
+ * `CFCSLP`, one variable (the code itself). Changing this text invalidates
+ * the registration — the telecom operator matches the delivered content
+ * against what was approved, not just the Content ID.
+ */
+function otpMessage(code: string): string {
+  return `${code} is your OTP to login to CFC SERVICES LLP. Valid for 5 minutes. Do not share this OTP with anyone.`;
+}
+
+/**
+ * One HTTP call to the SMS gateway (Smartping's HTTP API). A network failure
+ * or a gateway-level rejection (bad creds, insufficient balance, an
+ * unapproved sender) is **not configuration** — the server booted fine and
+ * the request was well-formed — so this throws 502, matching
+ * `services/razorpay.ts`'s `call()`, not 503.
+ *
+ * The gateway answers HTTP 200 whether the message was accepted or rejected;
+ * the real result is the JSON body's own `statusCode`/`state`, so both are
+ * checked rather than trusting the HTTP status alone.
+ */
+async function sendSms(phone: string, code: string): Promise<void> {
+  const url = new URL("/fe/api/v1/send", env.smsApiHost);
+  url.searchParams.set("username", env.smsApiUsername);
+  url.searchParams.set("password", env.smsApiPassword);
+  url.searchParams.set("unicode", "false");
+  url.searchParams.set("from", env.smsSenderId);
+  // The gateway wants the MSISDN without the leading `+`.
+  url.searchParams.set("to", phone.replace(/^\+/, ""));
+  url.searchParams.set("text", otpMessage(code));
+  url.searchParams.set("dltContentId", env.smsDltContentId);
+
+  const fail = () =>
+    new ApiError(
+      502,
+      "Could not send the verification code right now. Please try again.",
+      "SMS_SEND_FAILED",
+    );
+
+  let response: Response;
+  try {
+    response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  } catch (err) {
+    console.error("[otp] sms gateway unreachable", err);
+    throw fail();
+  }
+
+  const body = (await response.json().catch(() => null)) as {
+    statusCode?: number;
+    state?: string;
+    description?: string;
+  } | null;
+
+  if (body?.statusCode !== 200 || body.state !== "SUBMIT_ACCEPTED") {
+    // The phone number is already in every log line above this one in a
+    // production trace; logging it here too is what makes "which customer's
+    // code never arrived" answerable without a database query.
+    console.error("[otp] sms gateway rejected the request", { phone, body });
+    throw fail();
+  }
+}
+
+/**
  * Issues a code.
  *
  * Replaces any live code for the same purpose and number, so a pro who taps
@@ -113,11 +197,10 @@ export async function sendOtp(
 
   const existing = await Otp.findById(key).lean<OtpDoc>();
 
-  // The 30-second resend lock is lifted with the dummy, for the same reason
-  // the rate limiter is: it exists to protect an SMS budget, and there is no
-  // SMS. Leaving it on made a developer wait half a minute between attempts
-  // at a code that is not checked anyway.
-  if (!env.dummyOtp && existing && existing.resendAfter.getTime() > now) {
+  // The 30-second resend lock is lifted for the test bypass, for the same
+  // reason the rate limiter is: it exists to protect an SMS budget, and the
+  // bypass never sends one.
+  if (!testBypassActive && existing && existing.resendAfter.getTime() > now) {
     const wait = Math.ceil((existing.resendAfter.getTime() - now) / 1000);
     throw new ApiError(
       429,
@@ -141,20 +224,14 @@ export async function sendOtp(
     { upsert: true },
   );
 
-  if (env.dummyOtp) {
-    // `debug`, not `info`: visible to a developer running the server, absent
-    // from ordinary production-level logs. The master code is what is actually
-    // used to sign in, so this line is a convenience, not the mechanism.
-    console.debug(`[otp] ${purpose} ${phone} -> ${code} (dummy mode)`);
+  if (testBypassActive) {
+    // `debug`, not `info`: visible to a developer running the suite, absent
+    // from ordinary logs. selfcheck.ts never reads this — it submits
+    // `TEST_MASTER_OTP` instead — this line is a convenience, not the
+    // mechanism.
+    console.debug(`[otp] ${purpose} ${phone} -> ${code} (test bypass)`);
   } else {
-    // MSG91 goes here, once the DLT templates exist. Deliberately unwritten
-    // rather than stubbed: an SMS integration that cannot be tested is not
-    // worth the lines, and this branch is unreachable until the flag flips.
-    throw new ApiError(
-      503,
-      "SMS delivery is not configured yet.",
-      "NOT_CONFIGURED",
-    );
+    await sendSms(phone, code);
   }
 
   // Note what is absent: the code. Not in the response, not in an error.
@@ -179,40 +256,30 @@ export async function verifyOtp(
   const key = `${purpose}:${phone}`;
 
   /**
-   * While `AUTH_DUMMY_OTP` is on, **any correctly-shaped code is accepted**,
-   * with no record required.
-   *
-   * There is no SMS provider until the client's DLT templates clear, so there
-   * is nothing for a "real" code to be. Requiring one meant a tester had to
-   * have a live, unexpired, under-the-attempt-cap record before the dummy
-   * would even be considered — and a rate-limited send or a code left to age
-   * out locked them out of an app with no other way in.
-   *
-   * So the whole check is skipped. A developer types any six digits against
-   * any throwaway number and gets in, which is the point: the product above
-   * this line can be exercised end to end while the SMS below it does not
-   * exist yet.
+   * While `selfcheck.ts`'s bypass is active, **any correctly-shaped code is
+   * accepted**, with no record required — the suite submits `TEST_MASTER_OTP`
+   * and has no SMS to actually read a real code back from.
    *
    * ## What this is NOT
    *
    * It is not a weakening of the real path. Everything below — the hash
    * comparison, expiry, the attempt cap, single use — is untouched and is
-   * exactly what runs the moment `AUTH_DUMMY_OTP=false`. Turning DLT on is a
-   * one-line env change, not a rewrite.
+   * exactly what runs for every real login, always, on every server.
    *
    * ## The guard
    *
-   * **`env.ts` refuses to boot with `AUTH_DUMMY_OTP=true` under
-   * `NODE_ENV=production`.** That single check is the only thing standing
-   * between this and anyone signing in as anyone. Do not relax it to get a
-   * deploy out.
+   * There is no environment variable that turns this on. `testBypassActive`
+   * only ever becomes `true` because `selfcheck.ts` imported
+   * `enableOtpTestBypass` and called it — a real server's `index.ts` never
+   * does, so the question "could this be on in production by accident" has
+   * no path to "yes" to check for.
    */
-  if (env.dummyOtp) {
+  if (testBypassActive) {
     // Length is still enforced above, so a stray keypress is still refused and
-    // the screen's own validation keeps behaving as it will in production.
+    // the screen's own validation keeps behaving as it will for everyone else.
     //
     // Any record in flight is cleared, so a real code cannot be replayed once
-    // the dummy is switched off.
+    // a test run ends.
     await Otp.findByIdAndDelete(key);
     return;
   }

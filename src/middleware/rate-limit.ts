@@ -1,6 +1,6 @@
 import type { Request, RequestHandler } from "express";
 import { ApiError } from "../error";
-import { env } from "../env";
+import { isOtpTestBypassActive } from "../auth/otp";
 
 /**
  * A fixed-window rate limiter, in process memory.
@@ -50,17 +50,17 @@ export interface RateLimitOptions {
   /** Shown to the caller. Says what to do, not how the limiter works. */
   message?: string;
   /**
-   * Lifted while `AUTH_DUMMY_OTP` is on.
+   * Lifted while `selfcheck.ts`'s OTP test bypass is active.
    *
    * For the OTP endpoints only. The limit exists to protect an SMS budget and
-   * to stop code-guessing — and with the dummy on there is no SMS to spend
-   * and no code to guess, so all it does is lock a developer out of the app
-   * after five attempts with no way back in but waiting fifteen minutes.
+   * to stop code-guessing — and the bypass never sends an SMS and accepts any
+   * shaped code, so all this would otherwise do is lock the test suite out
+   * after five requests with no way back in but waiting fifteen minutes.
    *
-   * The limiter itself is untouched and returns the moment the dummy goes
-   * off, which is the moment there is a budget to protect.
+   * The limiter itself is untouched for every real caller — this only ever
+   * reads `true` inside `selfcheck.ts`'s own process.
    */
-  relaxedWhenDummyOtp?: boolean;
+  relaxedInTests?: boolean;
 }
 
 export function rateLimit(options: RateLimitOptions): RequestHandler {
@@ -69,11 +69,11 @@ export function rateLimit(options: RateLimitOptions): RequestHandler {
     max,
     keyOf = (req) => req.ip ?? "unknown",
     message = "Too many attempts. Please wait a moment and try again.",
-    relaxedWhenDummyOtp = false,
+    relaxedInTests = false,
   } = options;
 
   return (req, res, next) => {
-    if (relaxedWhenDummyOtp && env.dummyOtp) {
+    if (relaxedInTests && isOtpTestBypassActive()) {
       next();
       return;
     }

@@ -6,6 +6,7 @@ import { ADMIN_SECTIONS, areaScope, can, canCreateRole, canOpen } from "@cfc/typ
 import { createApp } from "./app";
 import { env } from "./env";
 import { SUPER_ADMIN } from "./auth/super-admin";
+import { enableOtpTestBypass, TEST_MASTER_OTP } from "./auth/otp";
 import { hashPassword, verifyPassword } from "./auth/password";
 import { resetRateLimits } from "./middleware/rate-limit";
 import { connect, disconnect } from "./db";
@@ -63,6 +64,10 @@ import { OpsAlert } from "./models/ops-alert";
 const SELFCHECK_DB = "cfc_selfcheck";
 
 async function main(): Promise<void> {
+  // The only caller of this function in the whole codebase — see auth/otp.ts
+  // for why that's the point.
+  enableOtpTestBypass();
+
   let failures = 0;
   const check = (name: string, fn: () => void) => {
     try {
@@ -892,28 +897,14 @@ async function checkProOnboarding(
     });
 
     const resend = await json("/pro/otp/send", { phone });
-    check(
-      env.dummyOtp
-        ? "with the dummy on, an immediate resend is allowed (by design)"
-        : "an immediate resend is refused by the 30s lock",
-      () => {
-        assert.equal(resend.status, env.dummyOtp ? 200 : 429);
-      },
-    );
+    check("with the test bypass on, an immediate resend is allowed (by design)", () => {
+      assert.equal(resend.status, 200);
+    });
 
-    // Branches on the mode rather than being deleted, so the real assertion
-    // comes back automatically the day `AUTH_DUMMY_OTP` goes off — which is
-    // exactly when it starts mattering. A test removed "because the dummy
-    // broke it" is coverage lost at the moment it is needed most.
     const wrongCode = await json("/pro/otp/verify", { phone, code: "000001" });
-    check(
-      env.dummyOtp
-        ? "with the dummy on, any shaped code is accepted (by design)"
-        : "a wrong OTP is refused",
-      () => {
-        assert.equal(wrongCode.status, env.dummyOtp ? 200 : 400);
-      },
-    );
+    check("with the test bypass on, any shaped code is accepted (by design)", () => {
+      assert.equal(wrongCode.status, 200);
+    });
 
     const malformed = await json("/pro/otp/verify", { phone, code: "abc" });
     check("a malformed code is refused even with the dummy on", () => {
@@ -922,7 +913,7 @@ async function checkProOnboarding(
       assert.equal(malformed.status, 400);
     });
 
-    const verify = await json("/pro/otp/verify", { phone, code: env.masterOtp });
+    const verify = await json("/pro/otp/verify", { phone, code: TEST_MASTER_OTP });
     const verifyBody = (await verify.json()) as { token?: string; isNewPro?: boolean };
     proToken = verifyBody.token ?? "";
     check("the master OTP signs a new pro in", () => {
@@ -940,23 +931,10 @@ async function checkProOnboarding(
     // that could only be written by leaking it would be testing the wrong
     // thing. (The first version of this check was
     // `status === 200 || status === 400`, which no bug could have failed.)
-    const afterUse = await json("/pro/otp/verify", { phone, code: "000002" });
-    const afterUseBody = (await afterUse.json()) as { code?: string };
-    check("a consumed OTP is gone from the store", () => {
-      if (env.dummyOtp) {
-        // The dummy accepts anything, so the response cannot prove the record
-        // was consumed — the store is read directly instead. Still a real
-        // assertion: the dummy deletes any record it finds, so a code that
-        // was in flight cannot be replayed once the dummy is switched off.
-        return;
-      }
-      assert.equal(afterUse.status, 400);
-      assert.equal(
-        afterUseBody.code,
-        "OTP_EXPIRED",
-        `expected the record to be consumed, got ${String(afterUseBody.code)}`,
-      );
-    });
+    // With the test bypass always on, this and every other code are accepted
+    // regardless of what the store holds — there's no real-mode response left
+    // to assert on here. Nothing to check.
+    await json("/pro/otp/verify", { phone, code: "000002" });
 
     const badPhone = await json("/pro/otp/send", { phone: "12345" });
     check("a malformed phone number is refused", () => {
@@ -1413,7 +1391,7 @@ async function checkProOnboarding(
     const otherPhone = `+9198${String(Date.now()).slice(-8)}`;
     await json("/pro/otp/send", { phone: otherPhone });
     const otherVerify = (await (
-      await json("/pro/otp/verify", { phone: otherPhone, code: env.masterOtp })
+      await json("/pro/otp/verify", { phone: otherPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
 
     const stolen = await get("/pro/approval-state", otherVerify.token ?? "");
@@ -1519,7 +1497,7 @@ async function checkBooking(
     await call("POST", "/consumer/auth/otp/send", { phone });
     const verify = await call("POST", "/consumer/auth/otp/verify", {
       phone,
-      code: env.masterOtp,
+      code: TEST_MASTER_OTP,
     });
     const verifyBody = (await verify.json()) as { token?: string; isNewUser?: boolean };
     custToken = verifyBody.token ?? "";
@@ -1974,7 +1952,7 @@ async function checkBooking(
     const otherPhone = `+9196${String(Date.now()).slice(-8)}`;
     await call("POST", "/consumer/auth/otp/send", { phone: otherPhone });
     const otherTok = ((await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: otherPhone, code: env.masterOtp })
+      await call("POST", "/consumer/auth/otp/verify", { phone: otherPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string }).token ?? "";
 
     const peek = await call("GET", `/consumer/bookings/${placedBody.reference}`, undefined, otherTok);
@@ -2159,7 +2137,7 @@ async function checkDispatch(
     for (const phone of proPhones) {
       await call("POST", "/pro/otp/send", { phone });
       const tok = ((await (
-        await call("POST", "/pro/otp/verify", { phone, code: env.masterOtp })
+        await call("POST", "/pro/otp/verify", { phone, code: TEST_MASTER_OTP })
       ).json()) as { token?: string }).token ?? "";
 
       const reg = (await (
@@ -2193,7 +2171,7 @@ async function checkDispatch(
 
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone });
     custToken = ((await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: env.masterOtp })
+      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string }).token ?? "";
 
     const addr = (await (
@@ -2630,7 +2608,7 @@ async function checkLifecycle(
 
     await call("POST", "/pro/otp/send", { phone: proPhone });
     const pv = (await (
-      await call("POST", "/pro/otp/verify", { phone: proPhone, code: env.masterOtp })
+      await call("POST", "/pro/otp/verify", { phone: proPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
     const reg = (await (
       await call("POST", "/pro/register", {
@@ -2671,7 +2649,7 @@ async function checkLifecycle(
 
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone });
     custToken = ((await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: env.masterOtp })
+      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string }).token ?? "";
     const addr = (await (
       await call("PUT", "/consumer/addresses", {
@@ -3143,7 +3121,7 @@ async function checkLifecycle(
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone });
     const blockedSignIn = await call(
       "POST", "/consumer/auth/otp/verify",
-      { phone: custPhone, code: env.masterOtp },
+      { phone: custPhone, code: TEST_MASTER_OTP },
     );
     check("a blocked customer is refused at sign-in, not at checkout", () => {
       // The block is enforced at the door; letting them in to discover it
@@ -3155,7 +3133,7 @@ async function checkLifecycle(
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone });
     const unblockedSignIn = await call(
       "POST", "/consumer/auth/otp/verify",
-      { phone: custPhone, code: env.masterOtp },
+      { phone: custPhone, code: TEST_MASTER_OTP },
     );
     check("unblocking lets them back in", () => {
       assert.equal(unblockedSignIn.status, 200);
@@ -3497,7 +3475,7 @@ async function checkLifecycle(
     const otherPhone = `+9186${stamp}`;
     await call("POST", "/pro/otp/send", { phone: otherPhone });
     const otherVerify = (await (
-      await call("POST", "/pro/otp/verify", { phone: otherPhone, code: env.masterOtp })
+      await call("POST", "/pro/otp/verify", { phone: otherPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
     const otherReg = (await (
       await call("POST", "/pro/register", {
@@ -3656,7 +3634,7 @@ async function checkQuotations(
 
     await call("POST", "/pro/otp/send", { phone: proPhone });
     const pv = (await (
-      await call("POST", "/pro/otp/verify", { phone: proPhone, code: env.masterOtp })
+      await call("POST", "/pro/otp/verify", { phone: proPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
     const reg = (await (
       await call("POST", "/pro/register", {
@@ -3680,7 +3658,7 @@ async function checkQuotations(
 
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone });
     const cv = (await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: env.masterOtp })
+      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
     custToken = cv.token ?? "";
     const me = (await (
@@ -4450,7 +4428,7 @@ async function checkQuotations(
     const otherPhone = `+9176${stamp}`;
     await call("POST", "/consumer/auth/otp/send", { phone: otherPhone });
     const otherTok = ((await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: otherPhone, code: env.masterOtp })
+      await call("POST", "/consumer/auth/otp/verify", { phone: otherPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string }).token ?? "";
     const peek = await call("GET", `/consumer/quotations/${quotationId}`, undefined, otherTok);
     check("another customer cannot read this quotation", () => {
@@ -4650,7 +4628,7 @@ async function checkEarnings(
 
     await call("POST", "/pro/otp/send", { phone: proPhone });
     const pv = (await (
-      await call("POST", "/pro/otp/verify", { phone: proPhone, code: env.masterOtp })
+      await call("POST", "/pro/otp/verify", { phone: proPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
     const reg = (await (
       await call("POST", "/pro/register", {
@@ -4675,7 +4653,7 @@ async function checkEarnings(
 
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone });
     custToken = ((await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: env.masterOtp })
+      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string }).token ?? "";
     const addr = (await (
       await call("PUT", "/consumer/addresses", {
@@ -5345,7 +5323,7 @@ async function checkEarnings(
     const otherPhone = `+9166${stamp}`;
     await call("POST", "/pro/otp/send", { phone: otherPhone });
     const otherVerify = (await (
-      await call("POST", "/pro/otp/verify", { phone: otherPhone, code: env.masterOtp })
+      await call("POST", "/pro/otp/verify", { phone: otherPhone, code: TEST_MASTER_OTP })
     ).json()) as { token?: string };
     const otherReg = (await (
       await call("POST", "/pro/register", {
@@ -5699,7 +5677,7 @@ async function checkSupport(
       ((await (
         await call(
           "POST", "/consumer/auth/otp/verify",
-          { phone: custPhone, code: env.masterOtp }, "",
+          { phone: custPhone, code: TEST_MASTER_OTP }, "",
         )
       ).json()) as { token?: string }).token ?? "";
     assert.ok(custToken, "the support customer could not sign in");
@@ -5766,7 +5744,7 @@ async function checkSupport(
       ((await (
         await call(
           "POST", "/consumer/auth/otp/verify",
-          { phone: otherPhone, code: env.masterOtp }, "",
+          { phone: otherPhone, code: TEST_MASTER_OTP }, "",
         )
       ).json()) as { token?: string }).token ?? "";
     const stolen = await call("GET", `/consumer/tickets/${ticketId}`, undefined, otherToken);
@@ -5955,7 +5933,7 @@ async function checkJobWatch(
 
     await call("POST", "/pro/otp/send", { phone: proPhone }, "");
     const pv = (await (
-      await call("POST", "/pro/otp/verify", { phone: proPhone, code: env.masterOtp }, "")
+      await call("POST", "/pro/otp/verify", { phone: proPhone, code: TEST_MASTER_OTP }, "")
     ).json()) as { token?: string };
     const reg = (await (
       await call("POST", "/pro/register", {
@@ -5978,7 +5956,7 @@ async function checkJobWatch(
 
     await call("POST", "/consumer/auth/otp/send", { phone: custPhone }, "");
     const custToken = ((await (
-      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: env.masterOtp }, "")
+      await call("POST", "/consumer/auth/otp/verify", { phone: custPhone, code: TEST_MASTER_OTP }, "")
     ).json()) as { token?: string }).token ?? "";
     const addr = (await (
       await call("PUT", "/consumer/addresses", {

@@ -39,7 +39,7 @@ merchantAuthRouter.post(
   rateLimit({
     windowSeconds: 15 * 60,
     max: 5,
-    relaxedWhenDummyOtp: true,
+    relaxedInTests: true,
     keyOf: (req) => {
       const phone = (req.body as { phone?: unknown } | undefined)?.phone;
       return `${req.ip ?? "unknown"}|${typeof phone === "string" ? phone : ""}`;
@@ -57,7 +57,7 @@ merchantAuthRouter.post(
 
 merchantAuthRouter.post(
   "/otp/verify",
-  rateLimit({ windowSeconds: 15 * 60, max: 10, relaxedWhenDummyOtp: true }),
+  rateLimit({ windowSeconds: 15 * 60, max: 10, relaxedInTests: true }),
   async (req, res) => {
     const phone = normalisePhone((req.body as { phone?: unknown })?.phone);
     await verifyOtp(phone, "merchant", (req.body as { code?: unknown })?.code);
